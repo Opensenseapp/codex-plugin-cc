@@ -10,7 +10,7 @@ import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 import { clearBrokerSession, loadBrokerSession } from "./lib/broker-lifecycle.mjs";
-import { terminateProcessTree } from "./lib/process.mjs";
+import { snapshotProcessTree, terminateProcessTree } from "./lib/process.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 
@@ -70,7 +70,44 @@ async function main() {
   const managedSessionDir = options["managed-session-dir"] === true;
   writePidFile(pidFile);
 
-  const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+  // The app-server runs in its own process group (detached), so its tree can be
+  // stopped as a unit without touching this broker's group.
+  const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true, detached: true });
+
+  // Remember the app-server's process tree (ported from upstream #814). Tools the
+  // app-server launches (MCP servers, say) can leave its process group, and they are
+  // reparented when it exits, so each is recorded by pid and identity (start time and
+  // command). Shutdown signals a remembered pid only while it still has that identity,
+  // so a reused pid is never hit.
+  const appServerPid = appClient.proc?.pid ?? null;
+  const snapshotOptions = { expectedRootStartedAt: appClient.processStartedAt };
+  let appServerTree = null;
+  function rememberAppServerTree() {
+    if (!appServerPid || appClient.proc.exitCode !== null || appClient.proc.signalCode !== null) {
+      return appServerTree;
+    }
+    let current = null;
+    try {
+      current = snapshotProcessTree(appServerPid, snapshotOptions);
+    } catch {
+      return appServerTree;
+    }
+    if (!current) {
+      return appServerTree;
+    }
+    const owned = new Map((appServerTree ?? []).map((entry) => [`${entry.pid}:${entry.identity}`, entry]));
+    for (const entry of current) {
+      owned.set(`${entry.pid}:${entry.identity}`, entry);
+    }
+    // Leaves first, the app-server itself last.
+    appServerTree = [...owned.values()].sort(
+      (left, right) => Number(left.pid === appServerPid) - Number(right.pid === appServerPid)
+    );
+    return appServerTree;
+  }
+  rememberAppServerTree();
+  setInterval(rememberAppServerTree, 60 * 1000).unref();
+
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
@@ -189,35 +226,42 @@ async function main() {
     for (const socket of sockets) {
       socket.end();
     }
-    // Bound the app-server close: close() escalates only as far as SIGTERM,
-    // so a child that ignores it would wedge this shutdown indefinitely
-    // (record already cleared, session dir still present, both processes
-    // alive while the next command spawns a replacement). After the deadline,
-    // deliver a real force-kill; the child's exit settles the dangling close.
-    // On POSIX that must be SIGKILL to the pid itself: the child is not
-    // detached, so a process-group signal (kill(-pid)) hits ESRCH and
-    // terminateProcessTree delivers nothing there. On Windows the child is a
-    // cmd.exe wrapper, so the taskkill /T /F tree kill is the right tool.
+    // Ask the app-server to close, bounded: close() escalates only as far as
+    // SIGTERM, so a child that ignores it would wedge this shutdown. Then stop
+    // whatever is left of its tree (the app-server itself after the deadline, and
+    // any tools it launched that outlive it): SIGTERM, then SIGKILL a second later.
+    // On Windows the child is a cmd.exe wrapper, so taskkill /T /F is the tool.
+    const tree = rememberAppServerTree();
+    const stopTree = (signal) => {
+      try {
+        if (process.platform === "win32" || !tree || !appServerPid) {
+          if (appClient.proc && appClient.proc.exitCode === null && appClient.proc.signalCode === null) {
+            if (process.platform === "win32") {
+              terminateProcessTree(appClient.proc.pid);
+            } else {
+              appClient.proc.kill(signal);
+            }
+          }
+          return false;
+        }
+        return terminateProcessTree(appServerPid, { signal, snapshot: tree }).delivered;
+      } catch {
+        // Best effort; the whole-shutdown backstop above still applies.
+        return false;
+      }
+    };
     await Promise.race([
       appClient.close().catch(() => {}),
       new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          try {
-            if (appClient.proc && appClient.proc.exitCode === null) {
-              if (process.platform === "win32") {
-                terminateProcessTree(appClient.proc.pid);
-              } else {
-                appClient.proc.kill("SIGKILL");
-              }
-            }
-          } catch {
-            // Best effort; the whole-shutdown backstop above still applies.
-          }
-          resolve();
-        }, 5000);
-        timer.unref();
+        setTimeout(resolve, 5000);
       })
     ]);
+    if (stopTree("SIGTERM")) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1000);
+      });
+      stopTree("SIGKILL");
+    }
     if (server) {
       await new Promise((resolve) => server.close(resolve));
     }

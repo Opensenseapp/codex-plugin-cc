@@ -216,6 +216,18 @@ test("an idle broker with no Claude session id still exits after the idle timeou
   assert.deepEqual(await waitForTreeExit(broker.tree, 4000), []);
 });
 
+test("an idle broker takes the tools its app-server launched down with it", async () => {
+  const toolPidFile = path.join(shortTempDir("cxt-tool-"), "tool.pid");
+  const env = fixture("review-ok", { [IDLE_ENV]: "1000", FAKE_CODEX_TOOL_PID_FILE: toolPidFile });
+  const repo = makeRepo();
+  const broker = startBrokerFor(repo, env);
+  const toolPid = Number(fs.readFileSync(toolPidFile, "utf8"));
+  cleanupPids.add(toolPid);
+  assert.ok(isAlive(toolPid));
+
+  assert.deepEqual(await waitForTreeExit([...broker.tree, toolPid], 6000), []);
+});
+
 test("an unreachable recorded broker does not block commands and is gone within 5 s", async () => {
   const env = fixture("review-ok", { [IDLE_ENV]: "1000" });
   const repo = makeRepo();

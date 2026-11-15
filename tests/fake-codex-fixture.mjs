@@ -274,6 +274,17 @@ const bootState = loadState();
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
 saveState(bootState);
 
+if (process.env.FAKE_CODEX_TOOL_PID_FILE) {
+  // Stand-in for a tool the real app-server launches (an MCP server, say) that
+  // leaves the app-server's process group.
+  const tool = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    detached: true,
+    stdio: "ignore"
+  });
+  tool.unref();
+  fs.writeFileSync(process.env.FAKE_CODEX_TOOL_PID_FILE, String(tool.pid));
+}
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   if (!line.trim()) {
