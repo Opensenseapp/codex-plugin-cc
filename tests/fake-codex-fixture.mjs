@@ -657,6 +657,6 @@ export function buildEnv(binDir) {
     // Brokers exit themselves when idle; without a short window here, every
     // broker-spawning test would leave a broker + fake-codex pair running for
     // the default 30 minutes after the suite finishes.
-    CODEX_BROKER_IDLE_MS: process.env.CODEX_BROKER_IDLE_MS ?? "30000"
+    CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS: process.env.CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS ?? "30000"
   };
 }

@@ -269,17 +269,18 @@ async function main() {
   // Idle self-shutdown: a broker is spawned per working directory and is reused
   // across sessions, so no external actor can safely decide it is done. Instead
   // the broker exits itself once it has had no connections and no in-flight work
-  // for CODEX_BROKER_IDLE_MS (default 30 min; <= 0 disables). Callers respawn one
+  // for CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS (default 10 min; <= 0 disables;
+  // CODEX_BROKER_IDLE_MS is accepted as an alias). Callers respawn one
   // on demand, so exiting when idle is safe and stops brokers from accumulating.
   // Strict integer parsing: parseInt would truncate "30m" to 30ms and accept
   // scientific notation, silently inverting an "effectively never" intent into
   // near-instant shutdown. Malformed values fall back to the default, and the
   // value is clamped below Node's 2^31-1 setTimeout ceiling (beyond it the
   // timer fires after 1ms).
-  const idleRaw = (process.env.CODEX_BROKER_IDLE_MS ?? "").trim();
+  const idleRaw = (process.env.CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS ?? process.env.CODEX_BROKER_IDLE_MS ?? "").trim();
   const idleTimeoutMs = /^-?\d+$/.test(idleRaw)
     ? Math.min(Number(idleRaw), 2 ** 31 - 1)
-    : 30 * 60 * 1000;
+    : 10 * 60 * 1000;
   let idleTimer = null;
   function cancelIdleShutdown() {
     if (idleTimer) {
