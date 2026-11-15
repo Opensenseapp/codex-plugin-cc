@@ -57,14 +57,10 @@ const EXTERNAL_AGENT_IMPORT_TIMEOUT_MS = 2 * 60 * 1000;
 // and is never rejected on a stalled/dead process (rejectCompletion was dead
 // code). The foreground budget is set below the external Bash ceiling by the
 // companion so timeouts surface as structured errors instead of a SIGKILL.
-const DEFAULT_TURN_TIMEOUT_MS = 600000;
-
-// Resolve the per-turn budget at CALL time, not import time. The companion sets
-// CODEX_TURN_TIMEOUT_MS (e.g. the foreground budget, below the Bash ceiling)
-// AFTER this module is imported; reading it at import froze the value at the
-// default and made --turn-timeout-ms / the foreground budget inert. Reading it
-// when the turn actually starts lets the option/env override take effect.
-function resolveTurnTimeoutMs(options = {}) {
+// A per-turn deadline applies only when one is configured (--turn-timeout-ms or
+// CODEX_TURN_TIMEOUT_MS). There is no default: long background tasks are expected, and
+// a turn that outlives its client would keep running in the shared app-server.
+export function resolveTurnTimeoutMs(options = {}) {
   const fromOptions = Number(options.turnTimeoutMs);
   if (Number.isFinite(fromOptions) && fromOptions > 0) {
     return fromOptions;
@@ -73,7 +69,7 @@ function resolveTurnTimeoutMs(options = {}) {
   if (Number.isFinite(fromEnv) && fromEnv > 0) {
     return fromEnv;
   }
-  return DEFAULT_TURN_TIMEOUT_MS;
+  return null;
 }
 
 function cleanCodexStderr(stderr) {
@@ -667,14 +663,21 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     });
     const turnTimeoutMs = resolveTurnTimeoutMs(options);
     let deadlineTimer = null;
-    const deadline = new Promise((_resolve, reject) => {
-      deadlineTimer = setTimeout(() => {
-        reject(new Error(`codex turn exceeded the ${turnTimeoutMs}ms turn budget.`));
-      }, turnTimeoutMs);
-      deadlineTimer.unref?.();
-    });
+    const deadline =
+      turnTimeoutMs === null
+        ? null
+        : new Promise((_resolve, reject) => {
+            deadlineTimer = setTimeout(() => {
+              // Interrupt the turn so it does not keep running with no client attached.
+              if (state.threadId && state.turnId) {
+                client.request("turn/interrupt", { threadId: state.threadId, turnId: state.turnId }).catch(() => {});
+              }
+              reject(new Error(`codex turn exceeded the ${turnTimeoutMs}ms turn budget.`));
+            }, turnTimeoutMs);
+            deadlineTimer.unref?.();
+          });
     try {
-      return await Promise.race([state.completion, deadline]);
+      return await (deadline ? Promise.race([state.completion, deadline]) : state.completion);
     } finally {
       if (deadlineTimer) {
         clearTimeout(deadlineTimer);
