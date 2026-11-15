@@ -195,7 +195,10 @@ test("internal docs use task terminology for rescue runs", () => {
   const promptingSkill = read("skills/gpt-5-4-prompting/SKILL.md");
   const promptRecipes = read("skills/gpt-5-4-prompting/references/codex-prompt-recipes.md");
 
-  assert.match(runtimeSkill, /codex-companion\.mjs" task --prompt-file/);
+  // Prompts go in through a quoted heredoc on stdin: nothing in it is expanded by the
+  // shell, and no temp file is needed (--prompt-file only accepts paths in the cwd).
+  assert.match(runtimeSkill, /codex-companion\.mjs" task \[OPTIONS\] <<'CODEX_TASK_PROMPT'/);
+  assert.doesNotMatch(runtimeSkill, /\/tmp\/codex-prompt|printf/);
   assert.match(runtimeSkill, /Use `task` for every rescue request/i);
   assert.match(runtimeSkill, /task --resume-last/i);
   assert.match(promptingSkill, /Use `task` when the task is diagnosis/i);
@@ -225,4 +228,13 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(readme, /offer to install Codex for you/i);
   assert.match(readme, /\/codex:setup --enable-review-gate/);
   assert.match(readme, /\/codex:setup --disable-review-gate/);
+});
+
+test("rescue agent strips routing flags instead of passing --background to task", () => {
+  const agent = read("agents/codex-rescue.md");
+
+  // The outer /codex:rescue --background backgrounds the whole subagent; passing
+  // --background on to task would return a job-id placeholder instead of the result.
+  assert.match(agent, /Strip `--background` and `--wait` from the task text and do not pass them to `task`/);
+  assert.doesNotMatch(agent, /MUST pass that flag through to the `task` subcommand/);
 });

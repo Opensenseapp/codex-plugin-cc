@@ -8,17 +8,17 @@ user-invocable: false
 
 Use this skill only inside the `codex:codex-rescue` subagent.
 
-Primary helper:
-- `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --prompt-file /path/to/prompt.txt [OPTIONS]`
+Primary helper: pass the prompt on stdin through a quoted heredoc.
 
-For complex prompts with special characters, quotes, or multi-line content, always use `--prompt-file`:
-1. Write the prompt to a temp file: `printf '%s' 'your prompt here' > /tmp/codex-prompt.txt`
-2. Pass it via `--prompt-file /tmp/codex-prompt.txt`
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task [OPTIONS] <<'CODEX_TASK_PROMPT'
+<the task text, verbatim>
+CODEX_TASK_PROMPT
+```
 
-This avoids shell escaping issues that break prompts containing `$`, backticks, quotes, or newlines.
-
-Legacy positional form (avoid for complex prompts):
-- `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task "simple prompt"`
+- Keep the delimiter quoted (`<<'CODEX_TASK_PROMPT'`). The shell then expands nothing inside it, so `$(...)`, backticks, `$VARS`, quotes and newlines in the task text reach Codex unchanged and are never run.
+- Never put the task text inside a double-quoted shell argument: repository content in it could then run as a command.
+- `--prompt-file <path>` also works, but only for a file inside the working directory.
 
 Execution rules:
 - The rescue subagent is a forwarder, not an orchestrator. Its only job is to invoke `task` once and return that stdout unchanged.

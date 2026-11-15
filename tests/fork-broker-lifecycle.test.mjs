@@ -433,3 +433,18 @@ test("a legacy broker record without identity fields is never signalled", async 
   }
   assert.ok(isAlive(sleeper), "a legacy record's pid must never be signalled");
 });
+
+test("task reads a prompt from stdin verbatim, shell metacharacters included", () => {
+  const binDir = shortTempDir("cxt-bin-");
+  installFakeCodex(binDir, "review-ok");
+  const env = isolatedEnv(binDir, { [IDLE_ENV]: "1000" });
+  const repo = makeRepo();
+  const prompt = "Explain $(touch PWNED) and `whoami` and $HOME, with 'quotes' and \"doubles\".\nSecond line.";
+
+  const result = run("node", [SCRIPT, "task"], { cwd: repo, env, input: prompt });
+  assert.equal(result.status, 0, result.stderr);
+
+  const state = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.ok(state.lastTurnStart.prompt.includes(prompt), "the prompt must reach Codex unchanged");
+  assert.equal(fs.existsSync(path.join(repo, "PWNED")), false);
+});
