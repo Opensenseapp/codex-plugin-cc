@@ -8,6 +8,8 @@ This file records every upstream PR we considered and what we decided.
 
 ## Merged
 
+### Broker leak
+
 | PR | Title | Author | Review note |
 |---|---|---|---|
 | [#660](https://github.com/openai/codex-plugin-cc/pull/660) | Reap leaked broker sessions across working directories | siimvene | The base of the broker fix. The broker exits by itself once idle, when its `codex app-server` child exits, or when a forwarded request wedges. SessionEnd no longer kills a broker that other sessions share. Stale broker directories are removed only when their broker is provably dead. Reviewed at `8f4eec4`. |
@@ -16,11 +18,61 @@ This file records every upstream PR we considered and what we decided.
 | [#773](https://github.com/openai/codex-plugin-cc/pull/773) | bound hung broker connects instead of waiting forever | kevin9327 | Bounds each connection attempt. Its `withAppServer` retry change is already covered by #660. Reviewed at `a88d7d5`. |
 | [#749](https://github.com/openai/codex-plugin-cc/pull/749) | do not signal stale persisted pids | sylvesterkaczmarek | Teardown signals only a pid spawned in the same call. One test assertion was adjusted to fit #660's design, where the broker, not SessionEnd, retires its record. Reviewed at `1e29da7`. |
 
+### Other fixes
+
+| PR | Title | Author | Review note |
+|---|---|---|---|
+| [#290](https://github.com/openai/codex-plugin-cc/pull/290) | Use `--end-of-options` before user-controlled refs in git invocations | lohengrin332 | Security: `--end-of-options` before refs we pass to git, so a ref can't be read as an option. Reviewed at `7798180`. |
+| [#834](https://github.com/openai/codex-plugin-cc/pull/834) | fix: never inline the target of an untracked symlink in review context | nobrainer-tech | Security: an untracked symlink is never followed into the review prompt. Reviewed at `43fbe1d`. |
+| [#461](https://github.com/openai/codex-plugin-cc/pull/461) | fix: cap aggregate untracked content in review context (#405) | ayobamiseun | Caps the total untracked-file content placed in the review context. Reviewed at `671138b`. |
+| [#817](https://github.com/openai/codex-plugin-cc/pull/817) | fix: keep the status column and non-ASCII file names in review context | azixxxxx | Keeps the status column and non-ASCII file names. In the merge, `-z` is placed before `--end-of-options` so it works alongside #290. Reviewed at `7f99244`. |
+| [#165](https://github.com/openai/codex-plugin-cc/pull/165) | fix: handle EAGAIN in hook scripts when stdin is non-blocking | ikbear | Hooks read stdin in chunks and retry EAGAIN on a non-blocking pipe. Reviewed at `b51bc28`. |
+| [#657](https://github.com/openai/codex-plugin-cc/pull/657) | fix: rewrite session env exports instead of appending them | lukehutch | SessionStart rewrites its own `CLAUDE_ENV_FILE` exports instead of appending them on every start. Reviewed at `22a79e9`. |
+| [#429](https://github.com/openai/codex-plugin-cc/pull/429) | fix: treat signal-terminated subprocesses as failures in runCommand | SEPURI-SAI-KRISHNA | A child process killed by a signal counts as a failure, not success. Reviewed at `64e3db2`. |
+| [#747](https://github.com/openai/codex-plugin-cc/pull/747) | fix: make runCommand maxBuffer explicit | sylvesterkaczmarek | An explicit 256 MiB `maxBuffer`, so big diffs don't hit ENOBUFS. Reviewed at `26e52ab`. |
+| [#297](https://github.com/openai/codex-plugin-cc/pull/297) | fix(stop-review-gate): treat job as inactive when its pid is dead | yoshitarof | The stop gate treats a running job whose pid is dead as inactive. One upstream test was given a live pid. Reviewed at `42c3797`. |
+| [#396](https://github.com/openai/codex-plugin-cc/pull/396) | Add optional CODEX_REVIEW_GATE_MAX_ROUNDS cap to the stop review gate | dxcmb | Adds a round cap for the stop review gate. **The fork defaults it to 3** (upstream: opt-in). Reviewed at `d71889c`. |
+| [#289](https://github.com/openai/codex-plugin-cc/pull/289) | Harden `--prompt-file` against paths outside the working directory | lohengrin332 | `--prompt-file` must point inside the working directory. Reviewed at `64d3ce3`. |
+| [#399](https://github.com/openai/codex-plugin-cc/pull/399) | [Night Shift] Document --prompt-file for shell-safe prompt passing | Pgarciapg | Documents prompt passing for the rescue agent. **The fork instead uses a quoted heredoc on stdin** (see below). Reviewed at `49da37d`. |
+| [#319](https://github.com/openai/codex-plugin-cc/pull/319) | fix(codex-rescue): require Bash call unconditionally to stop fabricated forwarder output | mrlitong | The rescue agent must always call Codex, never answer itself. Reviewed at `5c1170c`. |
+| [#249](https://github.com/openai/codex-plugin-cc/pull/249) | fix: stop codex-rescue agent from swallowing task_ids | Shui-Zhou | The rescue agent treats incoming text as the task for Codex, not as instructions to itself. Its "pass `--background` through" line was replaced; see below. Reviewed at `87070c7`. |
+| [#325](https://github.com/openai/codex-plugin-cc/pull/325) | fix(rescue): pass timeout: 600000 on the inner task Bash call | ultsaza | The rescue Bash call gets the 10-minute maximum timeout. Reviewed at `367ed2f`. |
+| [#608](https://github.com/openai/codex-plugin-cc/pull/608) | fix(rescue): await the delegated Codex result instead of returning a placeholder | petersimmons1972 | The rescue Bash call runs in the foreground and returns Codex's real result. Reviewed at `aa70e6d`. |
+| [#637](https://github.com/openai/codex-plugin-cc/pull/637) | Accept the max and ultra reasoning tiers | Yinkai-Dong | Accepts the `max` and `ultra` reasoning efforts. Reviewed at `938ecee`. |
+| [#581](https://github.com/openai/codex-plugin-cc/pull/581) | fix: replay buffered thread lifecycle events before turn filtering | axisrow | Thread lifecycle events are no longer dropped by the turn filter. Reviewed at `3f6c345`. |
+| [#696](https://github.com/openai/codex-plugin-cc/pull/696) | Keep the inferred-completion timer referenced | stevebooks | The inferred-completion timer stays referenced, so the companion doesn't exit with no output. Reviewed at `90b2271`. |
+| [#809](https://github.com/openai/codex-plugin-cc/pull/809) | fix(runtime): process notifications when turn/start omits an ID | sylvesterkaczmarek | A turn whose `turn/start` response lacks an id no longer hangs. Reviewed at `80fe237`. |
+| [#843](https://github.com/openai/codex-plugin-cc/pull/843) | fix: ignore async messages when inferring turn completion | Hughhhhcoder | An async `final_answer` no longer ends the turn early. Reviewed at `5049beb`. |
+| [#775](https://github.com/openai/codex-plugin-cc/pull/775) | fix: do not crash when a fileChange start event omits changes | kevin9327 | A `fileChange` start event without changes no longer crashes the turn. Reviewed at `24f9fd1`. |
+| [#583](https://github.com/openai/codex-plugin-cc/pull/583) | fix: parse structured output wrapped in a markdown code fence | andyli953 | Structured output wrapped in a code fence is parsed. Reviewed at `9b4929d`. |
+| [#465](https://github.com/openai/codex-plugin-cc/pull/465) | Fix false approvals when adversarial review turns fail | CapCap | An adversarial review whose turn fails no longer reports "approve". Reviewed at `ab9a971`. |
+| [#376](https://github.com/openai/codex-plugin-cc/pull/376) | Bound the Codex turn await: fix unbounded hang on stalled/dead app-server + make turn budget configurable | russjhammond | Turns get a 10-minute deadline and fail if the app-server exits. **The fork drops its 110 s foreground cap** (see below). Reviewed at `b8b46ee`. |
+| [#504](https://github.com/openai/codex-plugin-cc/pull/504) | fix: report active jobs from explicit result lookups | NgoQuocViet2001 | `result <id>` reports a running job as running, not missing. Reviewed at `d436d10`. |
+| [#599](https://github.com/openai/codex-plugin-cc/pull/599) | fix: render status actions without raw HTML in the table cell | Wintersta7e | The status table no longer prints a literal `<br>`. Reviewed at `d8cabac`. |
+| [#831](https://github.com/openai/codex-plugin-cc/pull/831) | fix: preserve escaped pipes in status table cells | Linxiushen | Escaped pipes no longer break status table columns. Reviewed at `640e604`. |
+| [#688](https://github.com/openai/codex-plugin-cc/pull/688) | fix: resolve model aliases on review and adversarial-review | drewyd | Model aliases are resolved on review commands. Reviewed at `9da0b2c`. |
+| [#816](https://github.com/openai/codex-plugin-cc/pull/816) | fix: keep apostrophes and inline = values when parsing arguments | azixxxxx | Argument parsing keeps apostrophes and inline `=` values. Reviewed at `0d4845f`. |
+| [#800](https://github.com/openai/codex-plugin-cc/pull/800) | fix: don't split a surrogate pair when shortening the task thread name | SammyTourani | Shortened thread names no longer split a surrogate pair. Reviewed at `c71b647`. |
+| [#311](https://github.com/openai/codex-plugin-cc/pull/311) | fix: drop non-JSONL garbage on codex app-server stdout | lask3802 | Non-JSON noise on the app-server's stdout is skipped instead of failing the connection. Reviewed at `2dc20bf`. |
+
 ## Our own changes
 
 - **Broker idle timeout.** It is set with `CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS` and defaults to 10 minutes; `0` or less disables it. #660's `CODEX_BROKER_IDLE_MS` is still accepted as an alias.
 - **Process identity for reused brokers.** `broker.json` records `pidStartedAt`, so a pid reused by another process is never mistaken for a live broker.
 - **Acceptance tests.** `tests/fork-broker-lifecycle.test.mjs` pins the broker behaviour we rely on, whichever upstream changes supply it.
+- **Private, atomic state.** Without `CLAUDE_PLUGIN_DATA`, state moves from `os.tmpdir()/codex-companion` to `$XDG_STATE_HOME/codex-companion`, or `~/.local/state/codex-companion` when that is unset.
+  - The folder is created 0700 and refused if it is a symlink or belongs to another user. Files are written 0600.
+  - Another local user (on a shared `/tmp`) or a sandboxed Codex task could otherwise create or fill the old folder first.
+  - `state.json`, job files and `broker.json` are written atomically, so readers never see a half-written file.
+  - State kept in the old fallback location is not migrated.
+- **Guarded broker teardown.** Files named in `broker.json` are deleted only inside a `cxc-*` directory, directly under the temp directory, that carries the plugin's ownership marker.
+- **Rescue prompts go through a quoted heredoc on stdin**, so nothing in the task text is expanded by the shell. This replaces #399's `/tmp` prompt-file advice, which #289 would reject. The rescue agent strips `--background` and `--wait` rather than passing them to `task`; the outer command already backgrounds the agent (#608).
+- **The stop review gate is capped at 3 consecutive rounds by default.** Set `CODEX_REVIEW_GATE_MAX_ROUNDS`, or `0` for no cap.
+- **No 110 s foreground turn cap** (from #376). The 10-minute turn deadline and `--turn-timeout-ms` remain.
+
+## Open questions
+
+- **A broker forwards any request, including one that starts a thread with no sandbox.** If a sandboxed Codex process could connect to the broker's Unix socket, that would let it escape the sandbox. Whether the Codex sandbox allows that connection is not yet validated.
 
 ## Considered and not taken
 
@@ -31,4 +83,9 @@ This file records every upstream PR we considered and what we decided.
 | #680, #490, #836, #580, #652, #361 | Other idle-timeout implementations, all superseded by #660. |
 | #453, #685 | Exit or recovery when the app-server dies, superseded by #660. |
 | #300, #755, #619, #780, #829 | They bound the SessionEnd shutdown request or its hook timeout. SessionEnd no longer sends a shutdown request after #660, and the 3-second cap applies to the Codex CLI host, not Claude Code. |
+| #226, #613, #742 | They loosen the Codex sandbox. Not taken without a specific need. |
+| #501, #641 | They auto-accept MCP consent prompts. |
+| #692 | It requires inline prompts and forbids heredocs, which conflicts with our prompt-passing fix. |
 | #707 | Unsubscribes finished threads so tools don't accumulate inside a long-lived broker. Deferred to a later release: it is careful work, but it overlaps heavily with #660. |
+
+The remaining open upstream PRs were triaged by title, description and files changed, and were not taken. They are large features or new providers, Windows-only changes, duplicates of a merged PR, or docs and test-only changes. Nothing was dropped silently: ask in an issue if you think one should be reconsidered.
