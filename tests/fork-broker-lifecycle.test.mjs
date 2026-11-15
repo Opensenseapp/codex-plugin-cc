@@ -481,3 +481,16 @@ test("the stop review gate allows the stop after 3 blocked rounds by default", (
   assert.equal(decision(fourth), "allow");
   assert.match(fourth.stderr, /limit of 3 round/i);
 });
+
+test("a foreground task gets no short turn budget unless one is asked for", () => {
+  // Rescue runs give their Bash call 10 minutes; a 110 s foreground cap would cut them short.
+  const binDir = shortTempDir("cxt-bin-");
+  installFakeCodex(binDir, "review-ok");
+  const env = isolatedEnv(binDir, { [IDLE_ENV]: "1000" });
+  delete env.CODEX_TURN_TIMEOUT_MS;
+  const repo = makeRepo();
+
+  companion(["task", "say hello"], { cwd: repo, env });
+  const state = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(state.turnTimeoutEnv, null);
+});

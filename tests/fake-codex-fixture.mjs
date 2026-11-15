@@ -272,6 +272,7 @@ if (args[0] !== "app-server") {
 }
 const bootState = loadState();
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
+bootState.turnTimeoutEnv = process.env.CODEX_TURN_TIMEOUT_MS ?? null;
 saveState(bootState);
 
 if (process.env.FAKE_CODEX_TOOL_PID_FILE) {
