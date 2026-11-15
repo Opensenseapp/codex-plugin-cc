@@ -13,6 +13,7 @@ import {
   waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { getSessionRuntimeStatus } from "../plugins/codex/scripts/lib/codex.mjs";
+import { readProcessStartTime } from "../plugins/codex/scripts/lib/process.mjs";
 import net from "node:net";
 
 function makeSessionDir(tmpDir, name, pidContents, { managed = true } = {}) {
@@ -145,7 +146,9 @@ test("ensureBrokerSession reuses a live broker whose endpoint does not answer th
     pidFile: path.join(sessionDir, "broker.pid"),
     logFile: path.join(sessionDir, "broker.log"),
     sessionDir,
-    pid: process.pid
+    pid: process.pid,
+    // The fork reuses a slow broker only when its recorded start time matches too.
+    pidStartedAt: readProcessStartTime(process.pid)
   };
   fs.writeFileSync(session.pidFile, String(process.pid));
   fs.writeFileSync(session.logFile, "");

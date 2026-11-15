@@ -301,6 +301,25 @@ test("session end does not signal a recorded pid whose process start time no lon
   assert.ok(isAlive(sleeper), "an unrelated process that reused the pid must not be signalled");
 });
 
+test("a recorded broker whose pid now belongs to another process is replaced without signalling it", async () => {
+  const env = fixture("review-ok", { [IDLE_ENV]: "60000" });
+  const repo = makeRepo();
+  const sleeper = spawnSleeper();
+  const stateDir = resolveStateDirFor(repo, env);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(stateDir, "broker.json"),
+    JSON.stringify({ endpoint: "unix:/tmp/cxt-missing/broker.sock", pid: sleeper, pidStartedAt: "Thu Jan  1 00:00:00 1970" })
+  );
+
+  companion(["task", "say hello"], { cwd: repo, env });
+
+  const record = readBrokerRecord(repo, env);
+  assert.ok(record?.pid && record.pid !== sleeper, "a fresh broker should replace the stale record");
+  processTree(record.pid).forEach((pid) => cleanupPids.add(pid));
+  assert.ok(isAlive(sleeper), "the process that reused the pid must not be signalled");
+});
+
 test("session end with five brokers finishes within 4000 ms", async () => {
   const env = fixture("review-ok", { [IDLE_ENV]: "1000", CODEX_COMPANION_SESSION_ID: "sess-s" });
   const repos = Array.from({ length: 4 }, () => makeRepo());

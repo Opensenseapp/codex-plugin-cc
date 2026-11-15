@@ -6,6 +6,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { readProcessStartTime } from "./process.mjs";
 import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
@@ -182,6 +183,20 @@ function isBrokerProcessAlive(pid) {
   }
 }
 
+// A pid alone can be reused by an unrelated process after a broker dies uncleanly,
+// so reusing a slow broker (#768) also requires its recorded start time to match.
+// A record without one cannot be trusted and is replaced (nothing is signalled).
+// Windows has no start-time source here, so it keeps the pid check.
+function isRecordedBrokerAlive(session) {
+  if (!isBrokerProcessAlive(session.pid)) {
+    return false;
+  }
+  if (process.platform === "win32") {
+    return true;
+  }
+  return Boolean(session.pidStartedAt) && readProcessStartTime(session.pid) === session.pidStartedAt;
+}
+
 function brokerLockPath(cwd) {
   return path.join(resolveStateDir(cwd), "broker.lock");
 }
@@ -243,7 +258,7 @@ async function ensureBrokerSessionLocked(cwd, options = {}) {
     return existing;
   }
 
-  if (existing && isBrokerProcessAlive(existing.pid)) {
+  if (existing && isRecordedBrokerAlive(existing)) {
     // Alive but slow to answer: it is busy, not dead. Reuse it.
     return existing;
   }
@@ -295,7 +310,8 @@ async function ensureBrokerSessionLocked(cwd, options = {}) {
     pidFile,
     logFile,
     sessionDir,
-    pid: child.pid ?? null
+    pid: child.pid ?? null,
+    pidStartedAt: child.pid ? readProcessStartTime(child.pid) : null
   };
   saveBrokerSession(cwd, session);
   return session;
