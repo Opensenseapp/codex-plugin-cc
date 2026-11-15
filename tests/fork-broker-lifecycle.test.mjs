@@ -448,3 +448,36 @@ test("task reads a prompt from stdin verbatim, shell metacharacters included", (
   assert.ok(state.lastTurnStart.prompt.includes(prompt), "the prompt must reach Codex unchanged");
   assert.equal(fs.existsSync(path.join(repo, "PWNED")), false);
 });
+
+test("the stop review gate allows the stop after 3 blocked rounds by default", () => {
+  const binDir = shortTempDir("cxt-bin-");
+  installFakeCodex(binDir);
+  const env = isolatedEnv(binDir, { [IDLE_ENV]: "1000" });
+  delete env.CODEX_REVIEW_GATE_MAX_ROUNDS;
+  const repo = makeRepo();
+  const STOP_HOOK = path.join(PLUGIN_ROOT, "scripts", "stop-review-gate-hook.mjs");
+  companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+
+  const stop = (active) =>
+    run("node", [STOP_HOOK], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({
+        cwd: repo,
+        session_id: "sess-gate",
+        stop_hook_active: active,
+        last_assistant_message: "I completed the refactor and updated the retry logic."
+      })
+    });
+  const decision = (result) => {
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim() ? JSON.parse(result.stdout).decision ?? "allow" : "allow";
+  };
+
+  assert.equal(decision(stop(false)), "block");
+  assert.equal(decision(stop(true)), "block");
+  assert.equal(decision(stop(true)), "block");
+  const fourth = stop(true);
+  assert.equal(decision(fourth), "allow");
+  assert.match(fourth.stderr, /limit of 3 round/i);
+});

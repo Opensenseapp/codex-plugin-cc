@@ -67,12 +67,15 @@ function logNote(message) {
   process.stderr.write(`${message}\n`);
 }
 
-// Optional cap on how many consecutive stop-gate rounds run in one session.
-// Unset or 0 keeps the previous unbounded behavior.
+// Cap on how many consecutive stop-gate rounds run in one session. This fork
+// defaults to 3 so repository content cannot keep a session from ending; set
+// CODEX_REVIEW_GATE_MAX_ROUNDS to another number, or 0 for no cap.
+const DEFAULT_MAX_ROUNDS = 3;
+
 function getMaxRounds() {
   const raw = process.env.CODEX_REVIEW_GATE_MAX_ROUNDS;
-  if (raw == null || raw === "") {
-    return 0;
+  if (raw == null || raw.trim() === "") {
+    return DEFAULT_MAX_ROUNDS;
   }
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
