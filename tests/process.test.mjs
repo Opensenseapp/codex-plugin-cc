@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-
-import { snapshotProcessTree, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import {
+  formatCommandFailure,
+  runCommand,
+  runCommandChecked,
+  snapshotProcessTree,
+  terminateProcessTree
+} from "../plugins/codex/scripts/lib/process.mjs";
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
@@ -86,6 +91,7 @@ test("process snapshots include detached descendants and stop children before pa
     [30, 20, 10]
   );
 });
+
 test("process snapshot cleanup skips reused process identities", () => {
   const calls = [];
   terminateProcessTree(10, {
@@ -122,4 +128,40 @@ test("snapshot cleanup refuses a root whose original identity has changed", () =
   });
   assert.deepEqual(snapshot, []);
   assert.deepEqual(calls, []);
+});
+
+test("runCommand reports a signal-terminated process as a non-zero failure", () => {
+  const result = runCommand(process.execPath, ["-e", "process.kill(process.pid, 'SIGKILL')"]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.signal, "SIGKILL");
+});
+
+test("runCommandChecked throws when the child is killed by a signal", () => {
+  assert.throws(
+    () => runCommandChecked(process.execPath, ["-e", "process.kill(process.pid, 'SIGKILL')"]),
+    /signal=SIGKILL/
+  );
+});
+
+test("runCommand still reports a clean exit as status 0", () => {
+  const result = runCommand(process.execPath, ["-e", "process.exit(0)"]);
+  assert.equal(result.status, 0);
+  assert.equal(result.signal, null);
+});
+
+test("runCommand preserves a non-zero exit code", () => {
+  const result = runCommand(process.execPath, ["-e", "process.exit(3)"]);
+  assert.equal(result.status, 3);
+});
+
+test("formatCommandFailure surfaces the signal for a signal-killed command", () => {
+  const failure = formatCommandFailure({
+    command: "git",
+    args: ["status"],
+    status: 1,
+    signal: "SIGKILL",
+    stdout: "",
+    stderr: ""
+  });
+  assert.match(failure, /signal=SIGKILL/);
 });
