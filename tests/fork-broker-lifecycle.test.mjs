@@ -329,15 +329,19 @@ test("an idle timeout does not stop a broker while a job is still running", asyn
 });
 
 test("activity resets the broker idle clock", async () => {
-  const env = fixture("review-ok", { [IDLE_ENV]: "1500" });
+  // Each gap (1.5 s plus companion start-up) stays under the 4 s timeout, while the
+  // whole run lasts well over twice the timeout, so only a reset clock keeps one broker.
+  const env = fixture("review-ok", { [IDLE_ENV]: "4000" });
   const repo = makeRepo();
   const broker = startBrokerFor(repo, env);
+  const started = Date.now();
 
-  for (let index = 0; index < 4; index++) {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  for (let index = 0; index < 5; index++) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
     companion(["task", `keepalive ${index}`], { cwd: repo, env });
     assert.equal(readBrokerRecord(repo, env)?.pid, broker.pid, `request ${index} was served by a new broker`);
   }
+  assert.ok(Date.now() - started > 8000, "the run must outlast twice the idle timeout");
 });
 
 test("session end stops a broker in a worktree whose path contains spaces and quotes", async () => {
