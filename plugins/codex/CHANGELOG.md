@@ -14,11 +14,12 @@ First release of the Opensense-maintained fork, based on upstream v1.0.6 (`db52e
   - Atomic writes of `state.json`, job files and `broker.json`.
   - Broker teardown deletes only inside directories the plugin created.
 - **Stop review gate.** A round cap (#396) defaulting to 3; dead job pids are ignored (#297).
+- **Process safety.** Job runners are signalled only while their recorded start time matches. pid 0 and 1 are never signalled. Every `ps` call runs under `LC_ALL=C`.
 - **Rescue agent.**
-  - Prompts go to Codex through a quoted heredoc.
+  - Prompts go to Codex through a quoted heredoc with a random delimiter.
   - The agent always calls Codex and waits for the result (#319, #249, #608), with a 10-minute timeout (#325).
 - **Security.** #290 (`--end-of-options`), #834 (no symlink following in review context), #289 (`--prompt-file` confined to the working directory).
-- **Fixes.** #165, #657, #429, #747, #461, #817, #465, #583, #581, #696, #809, #843, #775, #376 (10-minute turn deadline), #504, #599, #831, #688, #637, #816, #800, #311.
+- **Fixes.** #165, #657, #429, #747, #461, #817, #465, #583, #581, #696, #809, #843, #775, #376 (a turn fails when the app-server exits; turn deadlines only when configured, and they interrupt the turn), #504, #599, #831, #688, #637, #816, #800, #311.
 - **Changed files:**
   - `scripts/app-server-broker.mjs`, `scripts/codex-companion.mjs`, `scripts/session-lifecycle-hook.mjs` and `scripts/stop-review-gate-hook.mjs`;
   - `scripts/lib/` `app-server.mjs`, `app-server-protocol.d.ts`, `args.mjs`, `broker-lifecycle.mjs`, `codex.mjs`, `fs.mjs`, `git.mjs`, `job-control.mjs`, `jsonl.mjs` (new), `process.mjs`, `render.mjs`, `state.mjs`, `task-prompt.mjs` (new) and `tracked-jobs.mjs`;

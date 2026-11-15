@@ -46,7 +46,7 @@ This file records every upstream PR we considered and what we decided.
 | [#775](https://github.com/openai/codex-plugin-cc/pull/775) | fix: do not crash when a fileChange start event omits changes | kevin9327 | A `fileChange` start event without changes no longer crashes the turn. Reviewed at `24f9fd1`. |
 | [#583](https://github.com/openai/codex-plugin-cc/pull/583) | fix: parse structured output wrapped in a markdown code fence | andyli953 | Structured output wrapped in a code fence is parsed. Reviewed at `9b4929d`. |
 | [#465](https://github.com/openai/codex-plugin-cc/pull/465) | Fix false approvals when adversarial review turns fail | CapCap | An adversarial review whose turn fails no longer reports "approve". Reviewed at `ab9a971`. |
-| [#376](https://github.com/openai/codex-plugin-cc/pull/376) | Bound the Codex turn await: fix unbounded hang on stalled/dead app-server + make turn budget configurable | russjhammond | Turns get a 10-minute deadline and fail if the app-server exits. **The fork drops its 110 s foreground cap** (see below). Reviewed at `b8b46ee`. |
+| [#376](https://github.com/openai/codex-plugin-cc/pull/376) | Bound the Codex turn await: fix unbounded hang on stalled/dead app-server + make turn budget configurable | russjhammond | A turn fails as soon as the app-server exits. **The fork keeps no default turn deadline** (see below). Reviewed at `b8b46ee`. |
 | [#504](https://github.com/openai/codex-plugin-cc/pull/504) | fix: report active jobs from explicit result lookups | NgoQuocViet2001 | `result <id>` reports a running job as running, not missing. Reviewed at `d436d10`. |
 | [#599](https://github.com/openai/codex-plugin-cc/pull/599) | fix: render status actions without raw HTML in the table cell | Wintersta7e | The status table no longer prints a literal `<br>`. Reviewed at `d8cabac`. |
 | [#831](https://github.com/openai/codex-plugin-cc/pull/831) | fix: preserve escaped pipes in status table cells | Linxiushen | Escaped pipes no longer break status table columns. Reviewed at `640e604`. |
@@ -66,13 +66,10 @@ This file records every upstream PR we considered and what we decided.
   - `state.json`, job files and `broker.json` are written atomically, so readers never see a half-written file.
   - State kept in the old fallback location is not migrated.
 - **Guarded broker teardown.** Files named in `broker.json` are deleted only inside a `cxc-*` directory, directly under the temp directory, that carries the plugin's ownership marker.
-- **Rescue prompts go through a quoted heredoc on stdin**, so nothing in the task text is expanded by the shell. This replaces #399's `/tmp` prompt-file advice, which #289 would reject. The rescue agent strips `--background` and `--wait` rather than passing them to `task`; the outer command already backgrounds the agent (#608).
+- **Rescue prompts go through a quoted heredoc on stdin**, with a fresh random delimiter on every call, so nothing in the task text is expanded or run by the shell. This replaces #399's `/tmp` prompt-file advice, which #289 would reject. The rescue agent strips `--background` and `--wait` rather than passing them to `task`; the outer command already backgrounds the agent (#608).
 - **The stop review gate is capped at 3 consecutive rounds by default.** Set `CODEX_REVIEW_GATE_MAX_ROUNDS`, or `0` for no cap.
-- **No 110 s foreground turn cap** (from #376). The 10-minute turn deadline and `--turn-timeout-ms` remain.
-
-## Open questions
-
-- **A broker forwards any request, including one that starts a thread with no sandbox.** If a sandboxed Codex process could connect to the broker's Unix socket, that would let it escape the sandbox. Whether the Codex sandbox allows that connection is not yet validated.
+- **No default turn deadline.** #376 added a 10-minute default and a 110 s cap for foreground runs, which would cut off long background tasks. A deadline now applies only with `--turn-timeout-ms` or `CODEX_TURN_TIMEOUT_MS`, and when it fires the turn is interrupted. #376's "fail when the app-server exits" stays.
+- **Job runners are signalled only while their recorded start time matches.** `terminateProcessTree` refuses pid 0 and 1, and every `ps` call runs with `LC_ALL=C`, so process identities compare correctly under any locale.
 
 ## Considered and not taken
 
