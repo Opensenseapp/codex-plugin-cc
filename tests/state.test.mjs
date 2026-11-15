@@ -7,13 +7,20 @@ import assert from "node:assert/strict";
 import { makeTempDir } from "./helpers.mjs";
 import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
 
-test("resolveStateDir uses a temp-backed per-workspace directory", () => {
+test("resolveStateDir uses a private per-user directory when CLAUDE_PLUGIN_DATA is unset", () => {
   const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-
-  assert.equal(stateDir.startsWith(os.tmpdir()), true);
-  assert.match(path.basename(stateDir), /.+-[a-f0-9]{16}$/);
-  assert.match(stateDir, new RegExp(`^${os.tmpdir().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  const previous = { data: process.env.CLAUDE_PLUGIN_DATA, xdg: process.env.XDG_STATE_HOME };
+  delete process.env.CLAUDE_PLUGIN_DATA;
+  delete process.env.XDG_STATE_HOME;
+  try {
+    const stateDir = resolveStateDir(workspace);
+    // Not os.tmpdir(): another local user or a sandboxed Codex task could create that first.
+    assert.equal(path.dirname(stateDir), path.join(os.homedir(), ".local", "state", "codex-companion"));
+    assert.match(path.basename(stateDir), /.+-[a-f0-9]{16}$/);
+  } finally {
+    if (previous.data !== undefined) process.env.CLAUDE_PLUGIN_DATA = previous.data;
+    if (previous.xdg !== undefined) process.env.XDG_STATE_HOME = previous.xdg;
+  }
 });
 
 test("resolveStateDir uses CLAUDE_PLUGIN_DATA when it is provided", () => {

@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { writeFileAtomic } from "./fs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
-const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "codex-companion");
 const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
@@ -38,9 +38,38 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
+  return path.join(resolveStateRoot(), `${slug}-${hash}`);
+}
+
+// Without CLAUDE_PLUGIN_DATA, keep state in a private per-user folder
+// ($XDG_STATE_HOME/codex-companion, else ~/.local/state/codex-companion). Upstream used
+// os.tmpdir()/codex-companion, which another local user (on a shared /tmp) or a
+// sandboxed Codex task (which may write to the temp directory) could create or fill
+// first, steering what the companion later deletes or signals.
+export function resolveStateRoot() {
   const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
-  return path.join(stateRoot, `${slug}-${hash}`);
+  if (pluginDataDir) {
+    return path.join(pluginDataDir, "state");
+  }
+  const xdgStateHome = process.env.XDG_STATE_HOME;
+  const base = xdgStateHome && path.isAbsolute(xdgStateHome) ? xdgStateHome : path.join(os.homedir(), ".local", "state");
+  return path.join(base, "codex-companion");
+}
+
+// The state root must be a real directory owned by this user, readable only by them.
+function ensurePrivateStateRoot() {
+  const root = resolveStateRoot();
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(root);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refusing to use the codex-companion state root ${root}: it is not a real directory.`);
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error(`Refusing to use the codex-companion state root ${root}: it belongs to another user.`);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    fs.chmodSync(root, 0o700);
+  }
 }
 
 export function resolveStateFile(cwd) {
@@ -52,7 +81,8 @@ export function resolveJobsDir(cwd) {
 }
 
 export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
+  ensurePrivateStateRoot();
+  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true, mode: 0o700 });
 }
 
 export function loadState(cwd) {
@@ -111,7 +141,7 @@ export function saveState(cwd, state) {
     removeFileIfExists(job.logFile);
   }
 
-  fs.writeFileSync(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
+  writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
   return nextState;
 }
 
@@ -196,7 +226,7 @@ export function getConfig(cwd) {
 export function writeJobFile(cwd, jobId, payload) {
   ensureStateDir(cwd);
   const jobFile = resolveJobFile(cwd, jobId);
-  fs.writeFileSync(jobFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`);
   return jobFile;
 }
 

@@ -7,7 +7,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { readProcessStartTime } from "./process.mjs";
-import { resolveStateDir } from "./state.mjs";
+import { writeFileAtomic } from "./fs.mjs";
+import { ensureStateDir, resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
@@ -135,9 +136,8 @@ export function loadBrokerSession(cwd) {
 }
 
 export function saveBrokerSession(cwd, session) {
-  const stateDir = resolveStateDir(cwd);
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
+  ensureStateDir(cwd);
+  writeFileAtomic(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`);
 }
 
 export function clearBrokerSession(cwd) {
@@ -317,6 +317,31 @@ async function ensureBrokerSessionLocked(cwd, options = {}) {
   return session;
 }
 
+// Teardown takes its paths from broker.json, so it deletes only inside a broker
+// directory this plugin created: a cxc-* directory directly under the temp directory
+// that carries the ownership marker. A record pointing anywhere else is left alone.
+function isManagedBrokerDir(dir) {
+  if (!dir) {
+    return false;
+  }
+  try {
+    const real = fs.realpathSync(dir);
+    return (
+      path.basename(real).startsWith("cxc-") &&
+      path.dirname(real) === fs.realpathSync(os.tmpdir()) &&
+      fs.existsSync(path.join(real, MANAGED_MARKER_FILE))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function unlinkInsideManagedDir(file) {
+  if (file && isManagedBrokerDir(path.dirname(file)) && fs.existsSync(file)) {
+    fs.unlinkSync(file);
+  }
+}
+
 export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessionDir = null, ownedPid = null, killProcess = null }) {
   if (Number.isFinite(ownedPid) && killProcess) {
     try {
@@ -326,19 +351,14 @@ export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessi
     }
   }
 
-  if (pidFile && fs.existsSync(pidFile)) {
-    fs.unlinkSync(pidFile);
-  }
-
-  if (logFile && fs.existsSync(logFile)) {
-    fs.unlinkSync(logFile);
-  }
+  unlinkInsideManagedDir(pidFile);
+  unlinkInsideManagedDir(logFile);
 
   if (endpoint) {
     try {
       const target = parseBrokerEndpoint(endpoint);
-      if (target.kind === "unix" && fs.existsSync(target.path)) {
-        fs.unlinkSync(target.path);
+      if (target.kind === "unix") {
+        unlinkInsideManagedDir(target.path);
       }
     } catch {
       // Ignore malformed or already-removed broker endpoints during teardown.
@@ -346,7 +366,7 @@ export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessi
   }
 
   const resolvedSessionDir = sessionDir ?? (pidFile ? path.dirname(pidFile) : logFile ? path.dirname(logFile) : null);
-  if (resolvedSessionDir && fs.existsSync(resolvedSessionDir)) {
+  if (resolvedSessionDir && isManagedBrokerDir(resolvedSessionDir)) {
     try {
       const marker = path.join(resolvedSessionDir, MANAGED_MARKER_FILE);
       if (fs.existsSync(marker)) {
