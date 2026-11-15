@@ -8,9 +8,11 @@ import {
   ensureBrokerSession,
   loadBrokerSession,
   reapBrokerSessions,
-  saveBrokerSession
+  saveBrokerSession,
+  waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { getSessionRuntimeStatus } from "../plugins/codex/scripts/lib/codex.mjs";
+import net from "node:net";
 
 function makeSessionDir(tmpDir, name, pidContents, { managed = true } = {}) {
   const sessionDir = path.join(tmpDir, name);
@@ -201,4 +203,30 @@ test("ensureBrokerSession serializes concurrent callers so only one broker is cr
       // Already gone.
     }
   }
+});
+
+function hangingConnection() {
+  return {
+    setTimeout() {},
+    on() {
+      return this;
+    },
+    removeAllListeners() {},
+    end() {},
+    destroy() {}
+  };
+}
+
+test("waitForBrokerEndpoint returns false when connect hangs past the timeout", { timeout: 2000 }, async (t) => {
+  const originalCreateConnection = net.createConnection;
+  net.createConnection = hangingConnection;
+  t.after(() => {
+    net.createConnection = originalCreateConnection;
+  });
+
+  const started = Date.now();
+  const ready = await waitForBrokerEndpoint("unix:/tmp/codex-hung-broker.sock", 150);
+
+  assert.equal(ready, false);
+  assert.equal(Date.now() - started < 1000, true);
 });
