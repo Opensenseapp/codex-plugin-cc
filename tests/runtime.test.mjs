@@ -2168,6 +2168,8 @@ test("stop hook logs running tasks to stderr without blocking when the review ga
             title: "Codex Task",
             jobClass: "task",
             sessionId: "sess-current",
+            // #297: a running job counts as active only while its pid is alive.
+            pid: process.pid,
             logFile: runningLog,
             createdAt: "2026-03-18T15:32:00.000Z",
             updatedAt: "2026-03-18T15:33:00.000Z"
