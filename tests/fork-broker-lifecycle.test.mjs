@@ -147,10 +147,16 @@ function startBrokerFor(cwd, env) {
 }
 
 function spawnSleeper() {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
-  child.unref();
-  cleanupPids.add(child.pid);
-  return child.pid;
+  // Started through a shell that exits at once, so the sleeper belongs to launchd/init,
+  // which reaps it as soon as it dies. A direct child would linger as a zombie until
+  // this process reaps it, and kill(pid, 0) succeeds on a zombie.
+  const result = spawnSync("/bin/sh", ["-c", `"${process.execPath}" -e "setInterval(() => {}, 1000)" >/dev/null 2>&1 & echo $!`], {
+    encoding: "utf8"
+  });
+  const pid = Number(result.stdout.trim());
+  assert.ok(Number.isInteger(pid) && pid > 1, `could not start a sleeper: ${result.stderr}`);
+  cleanupPids.add(pid);
+  return pid;
 }
 
 function runHook(event, { input, env, cwd, deadlineMs = 10000 }) {
