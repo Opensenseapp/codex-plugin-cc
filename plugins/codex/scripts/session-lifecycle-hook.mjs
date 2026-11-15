@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { terminateProcessTree } from "./lib/process.mjs";
+import { isSameProcess, terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import { loadBrokerSession, reapBrokerSessions, waitForBrokerEndpoint } from "./lib/broker-lifecycle.mjs";
 import { interruptAppServerTurn } from "./lib/codex.mjs";
@@ -189,7 +189,10 @@ async function cleanupSessionJobs(cwd, sessionId) {
       }
     }
     try {
-      terminateProcessTree(job.pid ?? Number.NaN);
+      // Signal the runner only while its pid still names the process that was recorded.
+      if (isSameProcess(job.pid, job.pidStartedAt)) {
+        terminateProcessTree(job.pid);
+      }
     } catch {
       // Ignore teardown failures during session shutdown.
     }

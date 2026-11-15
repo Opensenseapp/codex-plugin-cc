@@ -60,13 +60,29 @@ function looksLikeMissingProcessMessage(text) {
   return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
 }
 
+// ps prints start times in the locale's format (4 words under ja_JP, 5 under en_US),
+// and identities are compared word by word, so every ps call uses the C locale.
+const PS_OPTIONS = { shell: false, env: { ...process.env, LC_ALL: "C" } };
+
+// True only while pid still names the process that was recorded with startedAt. With no
+// start-time source (Windows) a recorded pid is trusted, as before.
+export function isSameProcess(pid, startedAt, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 1) {
+    return false;
+  }
+  if ((options.platform ?? process.platform) === "win32") {
+    return true;
+  }
+  return Boolean(startedAt) && readProcessStartTime(pid, options) === startedAt;
+}
+
 function normalizeProcessStartTime(value) {
   return value.trim().split(/\s+/).slice(0, 5).join(" ");
 }
 
 export function readProcessStartTime(pid, options = {}) {
   if ((options.platform ?? process.platform) === "win32") return null;
-  const result = (options.runCommandImpl ?? runCommand)("ps", ["-p", String(pid), "-o", "lstart="], { shell: false });
+  const result = (options.runCommandImpl ?? runCommand)("ps", ["-p", String(pid), "-o", "lstart="], PS_OPTIONS);
   if (result.error || result.status !== 0 || !result.stdout.trim()) return null;
   return normalizeProcessStartTime(result.stdout);
 }
@@ -74,7 +90,7 @@ export function readProcessStartTime(pid, options = {}) {
 export function snapshotProcessTree(pid, options = {}) {
   if ((options.platform ?? process.platform) === "win32") return null;
   const run = options.runCommandImpl ?? runCommand;
-  const result = run("ps", ["-axo", "pid=,ppid=,lstart=,comm="], { shell: false });
+  const result = run("ps", ["-axo", "pid=,ppid=,lstart=,comm="], PS_OPTIONS);
   if (result.error || result.status !== 0) throw new Error("Cannot inspect app-server descendants for cleanup.");
   const rows = result.stdout.split("\n").flatMap((line) => {
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
@@ -95,7 +111,9 @@ export function snapshotProcessTree(pid, options = {}) {
 }
 
 export function terminateProcessTree(pid, options = {}) {
-  if (!Number.isFinite(pid)) {
+  // pid 0 or 1 would become kill(0) / kill(-1): this process group, or every process
+  // the user owns.
+  if (!Number.isInteger(pid) || pid <= 1) {
     return { attempted: false, delivered: false, method: null };
   }
 
@@ -139,7 +157,7 @@ export function terminateProcessTree(pid, options = {}) {
 
   if (options.snapshot) {
     const results = options.snapshot.map((entry) => {
-      const current = runCommandImpl("ps", ["-p", String(entry.pid), "-o", "lstart=,comm="], { shell: false });
+      const current = runCommandImpl("ps", ["-p", String(entry.pid), "-o", "lstart=,comm="], PS_OPTIONS);
       if (current.error || current.status !== 0 || current.stdout.trim() !== entry.identity) {
         return { attempted: false, delivered: false, method: "identity-check" };
       }

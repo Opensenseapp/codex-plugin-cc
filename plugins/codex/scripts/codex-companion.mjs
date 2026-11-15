@@ -25,7 +25,7 @@ import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { readTaskPrompt } from "./lib/task-prompt.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, isSameProcess, readProcessStartTime, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -691,6 +691,7 @@ function enqueueBackgroundTask(cwd, job, request) {
     status: "queued",
     phase: "queued",
     pid: child.pid ?? null,
+    pidStartedAt: child.pid ? readProcessStartTime(child.pid) : null,
     logFile,
     request
   };
@@ -1002,7 +1003,10 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
+  // Signal the runner only while its pid still names the process that was recorded.
+  if (isSameProcess(job.pid, job.pidStartedAt)) {
+    terminateProcessTree(job.pid);
+  }
   appendLogLine(job.logFile, "Cancelled by user.");
 
   const completedAt = nowIso();
