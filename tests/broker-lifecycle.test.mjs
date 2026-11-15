@@ -9,6 +9,7 @@ import {
   loadBrokerSession,
   reapBrokerSessions,
   saveBrokerSession,
+  teardownBrokerSession,
   waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { getSessionRuntimeStatus } from "../plugins/codex/scripts/lib/codex.mjs";
@@ -229,4 +230,30 @@ test("waitForBrokerEndpoint returns false when connect hangs past the timeout", 
 
   assert.equal(ready, false);
   assert.equal(Date.now() - started < 1000, true);
+});
+
+test("teardownBrokerSession does not treat persisted pid metadata as process ownership", () => {
+  const killed = [];
+
+  teardownBrokerSession({
+    pid: 1234,
+    killProcess(pid) {
+      killed.push(pid);
+    }
+  });
+
+  assert.deepEqual(killed, []);
+});
+
+test("teardownBrokerSession may terminate a process explicitly owned by the caller", () => {
+  const killed = [];
+
+  teardownBrokerSession({
+    ownedPid: 1234,
+    killProcess(pid) {
+      killed.push(pid);
+    }
+  });
+
+  assert.deepEqual(killed, [1234]);
 });
