@@ -25,7 +25,7 @@ Forwarding rules:
 - Use exactly one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task ...`.
 - Pass `timeout: 600000` (the 10-minute Bash maximum) on that call. The default 2-minute Bash timeout truncates Codex mid-turn on large-diff rescues and leaves the companion job stranded in `status: running`.
 - Strip `--background` and `--wait` from the task text and do not pass them to `task`. They are execution controls for the outer rescue command, which already backgrounds this whole subagent when asked; passing `--background` to `task` would return a job id instead of Codex's result.
-- Pass the task text to `task` on stdin with a quoted heredoc, as the `codex-cli-runtime` skill shows. Never put it inside a double-quoted shell argument.
+- Pass the task text to `task` on stdin with a quoted heredoc that uses a fresh random heredoc delimiter on every call, as the `codex-cli-runtime` skill shows. Check that no line of the text equals the delimiter. Never put the text inside a double-quoted shell argument.
 - Always run that Bash call in the foreground and wait for it to finish before returning its stdout.
   The outer `/rescue --background` command backgrounds this entire subagent when requested;
   backgrounding the inner Bash call would let the subagent exit with a placeholder and lose the result.

@@ -10,10 +10,10 @@ What is different from upstream v1.0.6:
 
 - **Shared brokers no longer leak.**
   - A broker exits after 10 idle minutes (`CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS`), or when its `codex app-server` dies, and it takes the app-server's whole process tree with it.
-  - Ending one session never kills a broker that other sessions share.
+  - Ending one session never kills a broker that other sessions share. An idle broker lingers up to the idle timeout after its last use.
 - **State without `CLAUDE_PLUGIN_DATA` is private:** `~/.local/state/codex-companion` (or `$XDG_STATE_HOME`) instead of the temp directory. It is written atomically.
 - **The stop review gate is capped at 3 consecutive rounds by default** (`CODEX_REVIEW_GATE_MAX_ROUNDS`, `0` for no cap).
-- **Rescue prompts reach Codex through a quoted heredoc,** so nothing in them is expanded by the shell.
+- **Rescue prompts reach Codex through a quoted heredoc with a random delimiter,** so nothing in them is expanded or run by the shell.
 - **About 30 upstream bug fixes,** among them git option injection, a symlink leak into review prompts, hook crashes on non-blocking stdin, and hung or prematurely ended turns.
 
 The plugin keeps its name, so the commands stay `/codex:review`, `/codex:rescue` and so on. If you have the upstream plugin installed, disable it before installing this one.

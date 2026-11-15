@@ -197,7 +197,7 @@ test("internal docs use task terminology for rescue runs", () => {
 
   // Prompts go in through a quoted heredoc on stdin: nothing in it is expanded by the
   // shell, and no temp file is needed (--prompt-file only accepts paths in the cwd).
-  assert.match(runtimeSkill, /codex-companion\.mjs" task \[OPTIONS\] <<'CODEX_TASK_PROMPT'/);
+  assert.match(runtimeSkill, /codex-companion\.mjs" task \[OPTIONS\] <<'CODEX_TASK_PROMPT_<random>'/);
   assert.doesNotMatch(runtimeSkill, /\/tmp\/codex-prompt|printf/);
   assert.match(runtimeSkill, /Use `task` for every rescue request/i);
   assert.match(runtimeSkill, /task --resume-last/i);

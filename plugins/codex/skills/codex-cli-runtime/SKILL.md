@@ -11,12 +11,14 @@ Use this skill only inside the `codex:codex-rescue` subagent.
 Primary helper: pass the prompt on stdin through a quoted heredoc.
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task [OPTIONS] <<'CODEX_TASK_PROMPT'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task [OPTIONS] <<'CODEX_TASK_PROMPT_<random>'
 <the task text, verbatim>
-CODEX_TASK_PROMPT
+CODEX_TASK_PROMPT_<random>
 ```
 
-- Keep the delimiter quoted (`<<'CODEX_TASK_PROMPT'`). The shell then expands nothing inside it, so `$(...)`, backticks, `$VARS`, quotes and newlines in the task text reach Codex unchanged and are never run.
+- Replace `<random>` with a new random suffix for every call, such as 12 random hex digits, and use it on both lines.
+- Before running the command, make sure no line of the task text is exactly the delimiter. If one is, pick another suffix. A line equal to the delimiter would end the heredoc early, and the shell would run the rest of the text as commands.
+- Keep the delimiter quoted (`<<'...'`). The shell then expands nothing inside it, so `$(...)`, backticks, `$VARS`, quotes and newlines in the task text reach Codex unchanged and are never run.
 - Never put the task text inside a double-quoted shell argument: repository content in it could then run as a command.
 - `--prompt-file <path>` also works, but only for a file inside the working directory.
 
