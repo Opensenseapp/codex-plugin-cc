@@ -1836,7 +1836,9 @@ test("session end does not signal a stale broker pid", (t) => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotThrow(() => process.kill(sleeper.pid, 0));
-  assert.equal(loadBrokerSession(repo), null);
+  // The broker record is shared with any concurrent session and is retired by the
+  // broker itself (#660), so SessionEnd leaves it alone rather than clearing it.
+  assert.notEqual(loadBrokerSession(repo), null);
 });
 
 test("session end fully cleans up jobs for the ending session", async (t) => {
