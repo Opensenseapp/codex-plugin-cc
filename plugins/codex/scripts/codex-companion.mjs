@@ -31,8 +31,10 @@ import {
   generateJobId,
   getConfig,
   listJobs,
+  readJobFileIfPresent,
   setConfig,
   upsertJob,
+  withStateLock,
   writeJobFile
 } from "./lib/state.mjs";
 import {
@@ -1019,19 +1021,31 @@ async function handleCancel(argv) {
     errorMessage: "Cancelled by user."
   };
 
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
+  // Re-read under the state lock: a job that finished while the interrupt was in flight
+  // keeps its result.
+  const finishedMeanwhile = withStateLock(workspaceRoot, () => {
+    const latest = readJobFileIfPresent(workspaceRoot, job.id) ?? existing;
+    if (latest.status === "completed" || latest.status === "failed") {
+      return latest;
+    }
+    writeJobFile(workspaceRoot, job.id, {
+      ...latest,
+      ...nextJob,
+      cancelledAt: completedAt
+    });
+    upsertJob(workspaceRoot, {
+      id: job.id,
+      status: "cancelled",
+      phase: "cancelled",
+      pid: null,
+      errorMessage: "Cancelled by user.",
+      completedAt
+    });
+    return null;
   });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
+  if (finishedMeanwhile) {
+    throw new Error(`Job ${job.id} ${finishedMeanwhile.status} before it could be cancelled.`);
+  }
 
   const payload = {
     jobId: job.id,

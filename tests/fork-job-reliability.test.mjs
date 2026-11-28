@@ -19,6 +19,7 @@ import { makeTempDir } from "./helpers.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LIB = path.join(ROOT, "plugins", "codex", "scripts", "lib");
 const STATE = JSON.stringify(path.join(LIB, "state.mjs"));
+const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
 const sleepers = new Set();
 
 test.after(() => {
@@ -76,6 +77,52 @@ function spawnSleeper() {
   assert.ok(Number.isInteger(pid) && pid > 1, `could not start a sleeper: ${result.stderr}`);
   sleepers.add(pid);
   return pid;
+}
+
+function companion(args, { cwd, env = {} } = {}) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], { cwd, env: { ...process.env, ...env }, encoding: "utf8" });
+}
+
+function companionJson(args, options) {
+  const result = companion([...args, "--json"], options);
+  let payload = null;
+  try {
+    payload = JSON.parse(result.stdout);
+  } catch {
+    payload = null;
+  }
+  return { ...result, payload };
+}
+
+function stateDirOf(workspace) {
+  return probe(`import { resolveStateDir } from ${STATE}; console.log(resolveStateDir(process.argv[1]));`, [workspace]).trim();
+}
+
+// Writes jobs/<id>.json and state.json for a workspace the way the companion lays them out.
+function writeJobs(workspace, { stateJobs, jobFiles = {}, logs = {} }) {
+  const stateDir = stateDirOf(workspace);
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  for (const [id, record] of Object.entries(jobFiles)) {
+    fs.writeFileSync(path.join(jobsDir, `${id}.json`), JSON.stringify(record, null, 2));
+  }
+  for (const [id, text] of Object.entries(logs)) {
+    fs.writeFileSync(path.join(jobsDir, `${id}.log`), text);
+  }
+  fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ version: 1, config: {}, jobs: stateJobs }, null, 2));
+  return { stateDir, jobsDir };
+}
+
+function readJobFile(workspace, id) {
+  return JSON.parse(fs.readFileSync(path.join(stateDirOf(workspace), "jobs", `${id}.json`), "utf8"));
+}
+
+function startTimeOf(pid) {
+  return probe(
+    `import { readProcessStartTime } from ${JSON.stringify(path.join(LIB, "process.mjs"))};
+     console.log(JSON.stringify(readProcessStartTime(Number(process.argv[1]))));`,
+    [String(pid)]
+  ).trim();
 }
 
 function readState(workspace) {
@@ -191,4 +238,61 @@ test("a state lock left by a process that is gone, or whose pid was reused, is r
     assert.equal(lockLeft, false, "the lock must be released after the update");
     assert.ok(waitedMs < 3000, `a stale lock took ${waitedMs} ms to recover`);
   }
+});
+
+test("a finished job file wins over a stale running entry in state.json, and the entry is repaired", () => {
+  const workspace = makeTempDir();
+  const sleeper = spawnSleeper();
+  const id = "task-mwzfxc11-a1b2c3";
+  writeJobs(workspace, {
+    stateJobs: [
+      {
+        id,
+        status: "running",
+        phase: "finalizing",
+        title: "Codex Task",
+        jobClass: "task",
+        summary: "Investigate the flaky test",
+        // A live process: only the job file can say this job is done.
+        pid: sleeper,
+        pidStartedAt: JSON.parse(startTimeOf(sleeper)),
+        createdAt: "2026-11-21T10:00:00.000Z",
+        startedAt: "2026-11-21T10:00:01.000Z",
+        updatedAt: "2026-11-21T10:05:00.000Z"
+      }
+    ],
+    jobFiles: {
+      [id]: {
+        id,
+        status: "completed",
+        phase: "done",
+        title: "Codex Task",
+        jobClass: "task",
+        pid: null,
+        threadId: "thr_done",
+        completedAt: "2026-11-21T10:06:00.000Z",
+        result: { rawOutput: "Fixed the flaky test." },
+        rendered: "Fixed the flaky test.\n"
+      }
+    }
+  });
+
+  const single = companionJson(["status", id], { cwd: workspace });
+  assert.equal(single.status, 0, single.stderr);
+  assert.equal(single.payload.job.status, "completed");
+  assert.equal(single.payload.job.phase, "done");
+
+  const listing = companionJson(["status"], { cwd: workspace });
+  assert.equal(listing.status, 0, listing.stderr);
+  assert.deepEqual(listing.payload.running, []);
+  assert.equal(listing.payload.latestFinished?.id, id);
+
+  const result = companion(["result", id], { cwd: workspace });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Fixed the flaky test\./);
+
+  const repaired = readState(workspace).jobs.find((job) => job.id === id);
+  assert.equal(repaired.status, "completed");
+  assert.equal(repaired.pid, null);
+  assert.equal(repaired.completedAt, "2026-11-21T10:06:00.000Z");
 });

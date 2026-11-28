@@ -22,6 +22,14 @@ function nowIso() {
   return new Date().toISOString();
 }
 
+export function isActiveJobStatus(status) {
+  return status === "queued" || status === "running";
+}
+
+export function isTerminalJobStatus(status) {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 function defaultState() {
   return {
     version: STATE_VERSION,
@@ -399,15 +407,27 @@ export function getConfig(cwd) {
   return loadState(cwd).config;
 }
 
+// Job files carry their own updatedAt, so a reader can tell which of a job file and its
+// state.json entry was written last.
 export function writeJobFile(cwd, jobId, payload) {
   ensureStateDir(cwd);
   const jobFile = resolveJobFile(cwd, jobId);
-  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`);
+  writeFileAtomic(jobFile, `${JSON.stringify({ ...payload, updatedAt: nowIso() }, null, 2)}\n`);
   return jobFile;
 }
 
 export function readJobFile(jobFile) {
   return JSON.parse(fs.readFileSync(jobFile, "utf8"));
+}
+
+// The job file, or null when it is missing or unreadable.
+export function readJobFileIfPresent(cwd, jobId) {
+  const jobFile = resolveJobFile(cwd, jobId);
+  try {
+    return readJobFile(jobFile);
+  } catch {
+    return null;
+  }
 }
 
 function removeJobFile(jobFile) {

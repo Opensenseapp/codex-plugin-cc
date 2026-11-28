@@ -1,12 +1,139 @@
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
+import {
+  getConfig,
+  isActiveJobStatus,
+  isTerminalJobStatus,
+  listJobs,
+  readJobFile,
+  readJobFileIfPresent,
+  resolveJobFile,
+  updateState,
+  withStateLock
+} from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
 export const DEFAULT_MAX_PROGRESS_LINES = 4;
+
+// Lifecycle fields a per-job file may carry newer values for than its state.json entry.
+const STORED_LIFECYCLE_FIELDS = [
+  "status",
+  "phase",
+  "pid",
+  "pidStartedAt",
+  "threadId",
+  "turnId",
+  "startedAt",
+  "completedAt",
+  "cancelledAt",
+  "errorMessage",
+  "logFile",
+  "updatedAt"
+];
+
+function lifecycleRank(status) {
+  if (status === "queued") {
+    return 0;
+  }
+  if (status === "running") {
+    return 1;
+  }
+  return isTerminalJobStatus(status) ? 2 : -1;
+}
+
+function timestampOf(value) {
+  const parsed = Date.parse(value ?? "");
+  return Number.isFinite(parsed) ? parsed : -Infinity;
+}
+
+// The per-job file is written before state.json and holds the result, so it is the
+// better record of where a job is: take its lifecycle fields when it is further along
+// (queued < running < finished), or at the same stage but written later. A finished
+// state.json entry is final and is left as it is.
+export function overlayStoredJob(entry, stored) {
+  if (!stored || typeof stored !== "object" || (stored.id && stored.id !== entry.id)) {
+    return entry;
+  }
+  if (isTerminalJobStatus(entry.status)) {
+    return entry;
+  }
+  const entryRank = lifecycleRank(entry.status);
+  const storedRank = lifecycleRank(stored.status);
+  if (storedRank < 0) {
+    return entry;
+  }
+  const newer =
+    storedRank > entryRank || (storedRank === entryRank && timestampOf(stored.updatedAt) > timestampOf(entry.updatedAt));
+  if (!newer) {
+    return entry;
+  }
+  const merged = { ...entry };
+  let changed = false;
+  for (const key of STORED_LIFECYCLE_FIELDS) {
+    if (!(key in stored) || (key === "updatedAt" && !stored.updatedAt)) {
+      continue;
+    }
+    changed ||= key !== "updatedAt" && JSON.stringify(stored[key]) !== JSON.stringify(entry[key]);
+    merged[key] = stored[key];
+  }
+  return changed ? merged : entry;
+}
+
+function currentJobView(workspaceRoot, entry) {
+  return overlayStoredJob(entry, readJobFileIfPresent(workspaceRoot, entry.id));
+}
+
+function repairStateEntry(workspaceRoot, job) {
+  updateState(workspaceRoot, (state) => {
+    const index = state.jobs.findIndex((candidate) => candidate.id === job.id);
+    if (index === -1) {
+      return;
+    }
+    const next = { ...state.jobs[index] };
+    for (const key of STORED_LIFECYCLE_FIELDS) {
+      if (key in job) {
+        next[key] = job[key];
+      }
+    }
+    state.jobs[index] = next;
+  });
+}
+
+// An unfinished state.json entry is checked against its job file. When they disagree,
+// the entry is recomputed and repaired under the state lock from what is on disk then.
+function refreshJob(workspaceRoot, entry) {
+  if (!isActiveJobStatus(entry.status)) {
+    return entry;
+  }
+  const view = currentJobView(workspaceRoot, entry);
+  if (view === entry) {
+    return entry;
+  }
+  try {
+    return withStateLock(workspaceRoot, () => {
+      const latest = listJobs(workspaceRoot).find((candidate) => candidate.id === entry.id);
+      if (!latest) {
+        return view;
+      }
+      const next = isActiveJobStatus(latest.status) ? currentJobView(workspaceRoot, latest) : latest;
+      if (next !== latest) {
+        repairStateEntry(workspaceRoot, next);
+      }
+      return next;
+    });
+  } catch {
+    // Reading must still work when the repair cannot be written.
+    return view;
+  }
+}
+
+// The jobs of a workspace as status, result, cancel and wait should see them.
+export function loadTrackedJobs(workspaceRoot) {
+  return listJobs(workspaceRoot).map((entry) => refreshJob(workspaceRoot, entry));
+}
 
 export function sortJobsNewestFirst(jobs) {
   return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
@@ -213,7 +340,7 @@ function matchJobReference(jobs, reference, predicate = () => true) {
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(loadTrackedJobs(workspaceRoot), options));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -241,7 +368,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(loadTrackedJobs(workspaceRoot));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
@@ -255,7 +382,8 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  const trackedJobs = loadTrackedJobs(workspaceRoot);
+  const jobs = sortJobsNewestFirst(reference ? trackedJobs : filterJobsForCurrentSession(trackedJobs));
 
   if (reference) {
     const selected = matchJobReference(jobs, reference);
@@ -285,10 +413,14 @@ export function resolveResultJob(cwd, reference) {
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(loadTrackedJobs(workspaceRoot));
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   if (reference) {
+    const finished = jobs.find((job) => job.id === reference && !isActiveJobStatus(job.status));
+    if (finished) {
+      throw new Error(`Job ${finished.id} is already ${finished.status}; there is nothing to cancel.`);
+    }
     const selected = matchJobReference(activeJobs, reference);
     if (!selected) {
       throw new Error(`No active job found for "${reference}".`);

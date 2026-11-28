@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import {
+  isTerminalJobStatus,
+  readJobFileIfPresent,
+  resolveJobLogFile,
+  upsertJob,
+  withStateLock,
+  writeJobFile
+} from "./state.mjs";
 import { readProcessStartTime } from "./process.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -76,42 +83,41 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   return (event) => {
     const normalized = normalizeProgressEvent(event);
     const patch = { id: jobId };
-    let changed = false;
 
     if (normalized.phase && normalized.phase !== lastPhase) {
-      lastPhase = normalized.phase;
       patch.phase = normalized.phase;
-      changed = true;
     }
-
     if (normalized.threadId && normalized.threadId !== lastThreadId) {
-      lastThreadId = normalized.threadId;
       patch.threadId = normalized.threadId;
-      changed = true;
     }
-
     if (normalized.turnId && normalized.turnId !== lastTurnId) {
-      lastTurnId = normalized.turnId;
       patch.turnId = normalized.turnId;
-      changed = true;
     }
-
-    if (!changed) {
+    if (Object.keys(patch).length === 1) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
-
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
+    try {
+      // The job file and its state.json entry change together, under the state lock, so
+      // a progress update cannot undo a cancel written by another process.
+      withStateLock(workspaceRoot, () => {
+        const storedJob = readJobFileIfPresent(workspaceRoot, jobId);
+        if (storedJob && isTerminalJobStatus(storedJob.status)) {
+          return;
+        }
+        if (storedJob) {
+          writeJobFile(workspaceRoot, jobId, { ...storedJob, ...patch });
+        }
+        upsertJob(workspaceRoot, patch);
+      });
+    } catch {
+      // A progress note that cannot be written must not fail the Codex run; the next
+      // event retries the same fields.
       return;
     }
-
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
-    });
+    lastPhase = patch.phase ?? lastPhase;
+    lastThreadId = patch.threadId ?? lastThreadId;
+    lastTurnId = patch.turnId ?? lastTurnId;
   };
 }
 
@@ -132,12 +138,26 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
   };
 }
 
-function readStoredJobOrNull(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
+// Raised when a job's record was already finished (most often cancelled) before its
+// runner started; the job is then not run.
+export class JobAlreadyFinishedError extends Error {
+  constructor(job) {
+    super(`Job ${job.id} was already ${job.status} before it started; not running it.`);
+    this.name = "JobAlreadyFinishedError";
+    this.job = job;
   }
-  return readJobFile(jobFile);
+}
+
+// Write a finished record unless the job was cancelled meanwhile: a cancel wins.
+function recordFinishedJob(workspaceRoot, jobId, buildRecord, statePatch) {
+  withStateLock(workspaceRoot, () => {
+    const existing = readJobFileIfPresent(workspaceRoot, jobId);
+    if (existing?.status === "cancelled") {
+      return;
+    }
+    writeJobFile(workspaceRoot, jobId, buildRecord(existing));
+    upsertJob(workspaceRoot, { id: jobId, ...statePatch });
+  });
 }
 
 export async function runTrackedJob(job, runner, options = {}) {
@@ -150,57 +170,68 @@ export async function runTrackedJob(job, runner, options = {}) {
     pidStartedAt: readProcessStartTime(process.pid),
     logFile: options.logFile ?? job.logFile ?? null
   };
-  writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
+  withStateLock(job.workspaceRoot, () => {
+    const existing = readJobFileIfPresent(job.workspaceRoot, job.id);
+    if (existing && isTerminalJobStatus(existing.status)) {
+      throw new JobAlreadyFinishedError(existing);
+    }
+    writeJobFile(job.workspaceRoot, job.id, runningRecord);
+    upsertJob(job.workspaceRoot, runningRecord);
+  });
 
   try {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      pid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      completedAt,
-      result: execution.payload,
-      rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      summary: execution.summary,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      pid: null,
-      completedAt
-    });
+    recordFinishedJob(
+      job.workspaceRoot,
+      job.id,
+      () => ({
+        ...runningRecord,
+        status: completionStatus,
+        threadId: execution.threadId ?? null,
+        turnId: execution.turnId ?? null,
+        pid: null,
+        phase: completionStatus === "completed" ? "done" : "failed",
+        completedAt,
+        result: execution.payload,
+        rendered: execution.rendered
+      }),
+      {
+        status: completionStatus,
+        threadId: execution.threadId ?? null,
+        turnId: execution.turnId ?? null,
+        summary: execution.summary,
+        phase: completionStatus === "completed" ? "done" : "failed",
+        pid: null,
+        completedAt
+      }
+    );
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: "failed",
-      phase: "failed",
-      pid: null,
-      errorMessage,
-      completedAt
-    });
+    recordFinishedJob(
+      job.workspaceRoot,
+      job.id,
+      (existing) => ({
+        ...(existing ?? runningRecord),
+        status: "failed",
+        phase: "failed",
+        errorMessage,
+        pid: null,
+        completedAt,
+        logFile: options.logFile ?? job.logFile ?? existing?.logFile ?? null
+      }),
+      {
+        status: "failed",
+        phase: "failed",
+        pid: null,
+        errorMessage,
+        completedAt
+      }
+    );
     throw error;
   }
 }
