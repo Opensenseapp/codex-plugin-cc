@@ -44,7 +44,7 @@ import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from 
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { isPidAlive, loadBrokerSession, markBrokerSessionStale } from "./broker-lifecycle.mjs";
 import { resolveCodexHome } from "./codex-home.mjs";
-import { classifyCodexError } from "./error-hints.mjs";
+import { matchesCodexError } from "./error-hints.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -715,11 +715,12 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 
 // A shared broker whose turn failed because its login is out of date must not take the
 // next job: mark its record, and the next job starts a fresh broker (it stops nobody).
+// Any error with the stale-login message counts, whichever hint is shown for the turn.
 async function noteStaleBrokerLogin(cwd, client, texts) {
   if (client?.transport !== "broker" || !client.endpoint) {
     return;
   }
-  if (classifyCodexError(texts)?.kind !== "stale-login") {
+  if (!matchesCodexError(texts, "stale-login")) {
     return;
   }
   await markBrokerSessionStale(cwd, client.endpoint, "A turn failed because the shared app-server's login is out of date.").catch(() => {});

@@ -258,3 +258,21 @@ test("setup's login check does not ask a broker that holds an out-of-date login"
   const startsAfter = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8")).appServerStarts;
   assert.equal(startsAfter, startsBefore + 1, "setup should read the login from a fresh app-server");
 });
+
+const MODEL_UNSUPPORTED = "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account.";
+
+// An independent review found that hint precedence decided broker retirement: a turn
+// whose errors held both an account-plan message and the stale-login message got the
+// account-plan hint, and its broker kept taking jobs.
+test("a turn with the stale-login message among its errors marks its broker stale, whichever hint is shown", () => {
+  const { env } = fixture("turn-error", {
+    FAKE_CODEX_ERRORS: JSON.stringify([STALE_LOGIN]),
+    FAKE_CODEX_FINAL_ERROR: MODEL_UNSUPPORTED
+  });
+  const repo = makeRepo();
+
+  const failed = companion(["task", "--json", "say hello"], { cwd: repo, env });
+  assert.notEqual(failed.status, 0);
+  assert.equal(JSON.parse(failed.stdout).errorKind, "account-plan", "the terminal error decides the hint");
+  assert.ok(readBrokerRecord(repo, env)?.staleReason, "the broker record should still be marked stale");
+});

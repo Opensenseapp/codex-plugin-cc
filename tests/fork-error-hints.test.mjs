@@ -19,9 +19,10 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, run } from "./helpers.mjs";
-import { classifyCodexError, ERROR_HINTS } from "../plugins/codex/scripts/lib/error-hints.mjs";
+import * as errorHints from "../plugins/codex/scripts/lib/error-hints.mjs";
 import { describeJobFailure } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
+const { classifyCodexError, ERROR_HINTS } = errorHints;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
 
@@ -230,4 +231,42 @@ test("the hint is taken from the terminal error first, and from earlier notifica
   assert.equal(describeJobFailure(POLICY, [STALE_LOGIN, POLICY]).errorKind, "policy-refusal");
   assert.equal(describeJobFailure("stream disconnected", [...RECONNECTS, "stream disconnected"]).errorKind, "never-connected");
   assert.equal(describeJobFailure("Something else broke.", ["Something else broke."]).errorKind, undefined);
+});
+
+// The same review found the patterns matched anywhere in a text, so a message quoted
+// inside an unrelated failure, or negated, got a hint.
+test("only the known message forms are recognized, after the usual prefixes, never a quote or a negation", () => {
+  const recognized = [
+    [`unexpected status 400 Bad Request: {"detail":"${MODEL_UNSUPPORTED}"}`, "account-plan"],
+    [`unexpected status 401 Unauthorized: ${STALE_LOGIN}`, "stale-login"],
+    [`{"error":{"message":"${STALE_LOGIN}","type":"invalid_request_error"}}`, "stale-login"],
+    [`2026-11-20T10:00:00.123Z ERROR codex_core::auth: ${STALE_LOGIN}`, "stale-login"],
+    [`stream error: ${POLICY}`, "policy-refusal"],
+    [`some earlier log line\nCodex error: ${POLICY}`, "policy-refusal"],
+    ["Reconnecting... 5/5 (stream disconnected before completion)", "never-connected"]
+  ];
+  for (const [text, kind] of recognized) {
+    assert.equal(classifyCodexError([text])?.kind, kind, text);
+  }
+  const unrelated = [
+    'Unit test failed: expected literal "flagged for possible cybersecurity risk" was missing',
+    `AssertionError: expected "${POLICY}" not to be shown`,
+    "This content was not flagged for possible cybersecurity risk.",
+    'assert.equal(message, "access token could not be refreshed because you have since logged out or signed in to another account")',
+    `Test failed: the 'gpt-5.5' model should not say it "is not supported when using Codex with a ChatGPT account"`,
+    'expected output to contain "Reconnecting... 5/5"'
+  ];
+  for (const text of unrelated) {
+    assert.equal(classifyCodexError([text]), null, text);
+  }
+});
+
+test("whether any text is a given failure is told apart from which hint wins", () => {
+  // account-plan comes first in the table, so it is the hint for these texts; the
+  // stale-login text among them still counts as a stale login.
+  assert.equal(classifyCodexError([MODEL_UNSUPPORTED, STALE_LOGIN]).kind, "account-plan");
+  assert.equal(typeof errorHints.matchesCodexError, "function");
+  assert.equal(errorHints.matchesCodexError([MODEL_UNSUPPORTED, STALE_LOGIN], "stale-login"), true);
+  assert.equal(errorHints.matchesCodexError([MODEL_UNSUPPORTED], "stale-login"), false);
+  assert.equal(errorHints.matchesCodexError([`quoted: "${STALE_LOGIN}"`], "stale-login"), false);
 });
