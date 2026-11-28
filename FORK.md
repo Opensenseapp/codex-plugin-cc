@@ -80,21 +80,36 @@ This file records every upstream PR we considered and what we decided.
   - status, result and `status --wait` mark a job failed only on positive evidence. A queued record names its launcher (pid and start time), so a live launcher keeps a slow worker's job alive. The worker it records, or the launcher before any worker is recorded, must be positively gone. `CODEX_COMPANION_QUEUED_GRACE_MS` (60 s) applies only to a queued record that names no process.
   - `status <job-id> --wait` reports `waitOutcome` and `waitedMs` and exits 0 completed, 1 failed or cancelled, 2 timed out, 3 stalled (`--stall-ms`, default 10 minutes). `--timeout-ms` bounds every lock wait and `ps` call in it, and `0` checks once.
   - cancel records the job as cancelled under the lock before it interrupts or signals anything. It exits 0 once that is recorded. It interrupts through the broker recorded for the job, since after a stale-login swap a newer broker does not know the turn.
+  - One function, `finishJob` in `tracked-jobs.mjs`, finishes a job, for the runner, the worker, cancel and reconciliation alike. Under the state lock it decides which outcome wins, writes the `--output` file, keeps a write error as `outputFileError`, and only then publishes the finished record, so the winner is the file's only writer.
   - A full job id is found in any workspace's state, by its entry or its job file. An id in several other workspaces is refused, naming them. Symlinks in the state tree are never followed.
   - Test helpers clear the caller's Claude session variables and use a temporary `CLAUDE_PLUGIN_DATA`. Race tests force their interleavings with barriers (`tests/race-preload.mjs`), not timing windows.
 - **The rescue agent waits on one background job** (unreleased). Claude Code moves a Bash call into the background after about 180 s, whatever its timeout, so the single long `task` call ended in an interim "still running" notice and a second one later.
   - The agent launches once with `task --background --json`, then waits with `status <job-id> --wait --timeout-ms 150000 --json` on Bash calls with `timeout: 170000`.
   - After one `stalled` it waits on with `--stall-ms 1800000`, and a second returns a fixed notice with the job id and log path.
-  - It returns `result <job-id>` verbatim. It may call `status --wait` and `result` for its own job only, and never relaunches, retries or cancels.
+  - It returns `result <job-id>` verbatim. It may call `status --wait` and `result` for its own job only, and never relaunches or retries the launch, or cancels.
+  - A status call without a JSON `waitOutcome` is a command error, not an outcome. It is repeated at most 3 times; then the agent returns a notice with the job id and the `status` and `result` commands, never nothing.
+  - `/codex:rescue --cwd <dir>` passes the same `--cwd` to `task-resume-candidate`.
 - **Rescue tasks get write access by default** (unreleased), reviews and diagnosis included: Codex's read-only sandbox cannot write report files or run tests. A "review only, do not modify files" instruction stays in the prompt; `--read-only` asks for a read-only run.
 - **`task --output <file>`** (unreleased), for sessions that used `codex exec -o` instead of the companion.
-  - The final output is written when the job ends, before it is recorded as finished; a failed job writes its error and hint.
+  - The final output is written when the job ends, before it is recorded as finished, by whichever outcome finishes it; a failed job writes its error and hint, a cancelled one the cancel.
   - The path must be absolute and outside the state folder, through symlinks too, and is checked at launch and at write time. Folders are created, and the file is written atomically, 0600.
   - `task --cwd <dir>` is documented as the way to choose Codex's working, and writable, directory.
-- **Failure hints** (unreleased). One table, `scripts/lib/error-hints.mjs`, classifies four Codex messages that sessions misread or retried pointlessly: an account or plan problem, a shared app-server holding an old login, a policy refusal, and a thread that never connected. A failed job stores `errorHint` and `errorKind` beside its verbatim `errorMessage`, and every place a failure is shown adds the hint.
+- **Failure hints** (unreleased). One table, `scripts/lib/error-hints.mjs`, classifies four Codex messages that sessions misread or retried pointlessly: an account or plan problem, a shared app-server holding an old login, a policy refusal, and a thread that never connected. A failed job stores `errorHint` and `errorKind` beside its `errorMessage`, and every place a failure is shown adds the hint.
+  - `errorMessage` is the turn's terminal error, which also picks the hint first; an earlier error notification (a reconnect attempt) no longer replaces it. Foreground `task --json` carries it too.
+  - Patterns match the known message forms only, after transport prefixes, so a quoted or negated message gets no hint. Broker retirement asks separately whether any error is the stale-login message, so hint order cannot hide it.
 - **No broker with an out-of-date login** (unreleased). After `codex login`, the shared broker's app-server kept the old tokens and failed every job, while `codex exec` worked.
-  - `broker.json` records `startedAt`. A broker that started before the latest change to `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`), or whose turn failed with the stale-login message, gets no new work: the next job starts a fresh broker.
+  - `broker.json` records `startedAt` and an `authFingerprint` of `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) taken as the broker starts: path, modification time, size and inode. A broker whose auth file no longer matches it, or whose turn failed with the stale-login message, gets no new work: the next job starts a fresh broker. Comparing with the snapshot, not the clock, means an auth file dated in the future causes no churn.
+  - A relative `CODEX_HOME` is made absolute once, at the companion's entry point, so the login check, the broker and its app-servers read the same file.
   - The old one is never signalled. Only its record goes, and it exits by itself once idle, under the same rules as any broker. A token refresh that rewrites the file also counts, at the cost of one fresh broker.
+
+## Known limits
+
+These are accepted for now, and documented rather than fixed:
+
+- **`--output` containment is a guard against mistakes.** The path is checked to be outside the plugin's state folder, through symlinks, at launch and again just before the write. A local process that replaces a parent folder with a symlink between that check and the write can still redirect it; containment is not a defence against an adversarial process on the same machine.
+- **An explicit app-server endpoint is an override.** An endpoint given by option or by `CODEX_COMPANION_APP_SERVER_ENDPOINT` is used as it is: it bypasses stale-login avoidance and the check that a broker is still the process recorded. `--help` says so.
+- **`status --wait` bounds lock waits and process checks, not everything.** Its `--timeout-ms` does not bound `git rev-parse` (workspace resolution) or the scan of other workspaces for a full job id.
+- **The top lock guard is never broken automatically.** A `state.lock.breaking.breaking` left by two crashes in a row must be removed by hand; the error names it and says to remove it only if no companion process is running.
 
 ## Considered and not taken
 

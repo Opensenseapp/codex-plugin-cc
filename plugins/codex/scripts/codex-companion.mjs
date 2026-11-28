@@ -115,10 +115,12 @@ function printUsage() {
       "checkout. With --write that is where Codex can write (besides its temporary folders); it can",
       "still read other paths given by absolute path. The prompt comes from the arguments,",
       "--prompt-file, or stdin.",
-      "task --output <file> saves the final output to <file> when the job ends, failed jobs included (the",
-      "file then holds the error). The path must be absolute and outside the plugin's state folder;",
-      "missing folders are created, and the file is written atomically with mode 0600. task --background",
-      "--json prints one JSON object whose jobId field is the job id.",
+      "task --output <file> saves the final output to <file> when the job ends, failed and cancelled jobs",
+      "included (the file then holds the error or the cancel). It is written once, by whatever finishes",
+      "the job, before the job reads as finished; a write that fails is shown as outputFileError. The",
+      "path must be absolute and outside the plugin's state folder; missing folders are created, and",
+      "the file is written atomically with mode 0600. task --background --json prints one JSON object",
+      "whose jobId field is the job id.",
       "",
       "Jobs belong to the workspace (git checkout or worktree) they were started in; --cwd <dir> picks",
       "another workspace than the current directory's. status, result and cancel given a full job id",
@@ -136,7 +138,11 @@ function printUsage() {
       "",
       "cancel records the job as cancelled first, then interrupts its Codex turn on the app-server that",
       "runs it and stops its runner. It exits 0 once the cancel is recorded, even if the job finishes",
-      "meanwhile, and 1 when the job had already finished or cannot be found."
+      "meanwhile, and 1 when the job had already finished or cannot be found.",
+      "",
+      "CODEX_COMPANION_APP_SERVER_ENDPOINT, when set, names the app-server broker every command uses.",
+      "It is an override: a broker named this way is used as it is, without the check that passes over",
+      "a broker holding an out-of-date login or the check that it is still the process recorded."
     ].join("\n")
   );
 }

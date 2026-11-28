@@ -39,7 +39,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" result <job-id>
 Task options:
 - `--write` runs Codex in its workspace-write sandbox. Without it Codex runs read-only and cannot write report files or run tests.
 - `--cwd <dir>` picks the directory Codex works in: the git checkout that contains `<dir>`, or `<dir>` itself outside a checkout. Under `--write` that directory is where Codex can write (besides its temporary folders); it can still read other paths given by absolute path. The job is recorded in that directory's workspace; pass the same `--cwd <dir>` to `status` and `result` (a full job id is also found from any other workspace).
-- `--output <file>` saves the final rendered output to `<file>` when the job ends, for foreground and background jobs, failed jobs included (the file then holds the error). The path must be absolute and outside the plugin's state folder; missing parent folders are created, and the file is written atomically with mode 0600. `status` and `result` show the path.
+- `--output <file>` saves the final rendered output to `<file>` when the job ends, for foreground and background jobs, failed and cancelled jobs included (the file then holds the error or the cancel). It is written once, by whatever finishes the job, before the job reads as finished. The path must be absolute and outside the plugin's state folder; missing parent folders are created, and the file is written atomically with mode 0600. `status` and `result` show the path, and `outputFileError` when it could not be written.
 - `--model <model>`, `--effort <level>`, `--resume-last` and `--fresh` are described below.
 
 Execution rules:
@@ -77,7 +77,7 @@ Safety rules:
 - If the launch fails or Codex cannot be invoked, return nothing: there is no job id, so no job to report.
 
 Failure hints:
-- When a job fails with a known Codex error, `status`, `result`, the `--wait` output and foreground output add a `Hint:` line beside the original error text, which is kept verbatim. With `--json` the job carries `errorHint` and `errorKind`.
+- When a job fails with a known Codex error, `status`, `result`, the `--wait` output and foreground output add a `Hint:` line beside the error text: the turn's terminal error, which wins over earlier error notifications such as reconnect attempts. With `--json` the job, and a foreground `task --json` that failed, carry `errorMessage`, `errorHint` and `errorKind`. A message counts only in its known form, not when it is quoted inside another error.
 - `account-plan`: the model is not supported with a ChatGPT account. Switching models will not help; run `codex login` or check the plan.
 - `stale-login`: the access token could not be refreshed because of a newer login. The shared Codex app-server still holds the old login; the next job starts a fresh one.
 - `policy-refusal`: the content was flagged for possible cybersecurity risk. The same wording fails again; rephrase it as correctness or completeness questions.

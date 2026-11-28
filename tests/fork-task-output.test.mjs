@@ -183,6 +183,9 @@ test("--help documents task --output and --cwd", () => {
   assert.match(help.stdout, /--output <file> saves/);
   assert.match(help.stdout, /--cwd <dir> runs Codex in/);
   assert.match(help.stdout, /read other paths/i);
+  assert.match(help.stdout, /failed and cancelled jobs/);
+  // An explicit endpoint is an override, and says what it bypasses.
+  assert.match(help.stdout, /CODEX_COMPANION_APP_SERVER_ENDPOINT[\s\S]*override[\s\S]*out-of-date login/);
 });
 
 // --- One terminal finalization per job -------------------------------------------------
