@@ -731,12 +731,17 @@ rl.on("line", (line) => {
 	      }
 
 	      case "turn/interrupt": {
+	        const pending = interruptibleTurns.get(message.params.turnId);
 	        state.lastInterrupt = {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
+	        // Every interrupt, and whether it reached the app-server running that turn.
+	        state.interrupts = [
+	          ...(state.interrupts || []),
+	          { threadId: message.params.threadId, turnId: message.params.turnId, known: Boolean(pending), appServerPid: process.pid }
+	        ];
 	        saveState(state);
-	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {
 	          clearTimeout(pending.timer);
 	          interruptibleTurns.delete(message.params.turnId);

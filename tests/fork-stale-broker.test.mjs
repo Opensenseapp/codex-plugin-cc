@@ -9,6 +9,7 @@
 // starts a fresh one.
 
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import process from "node:process";
 import test from "node:test";
@@ -137,6 +138,17 @@ function runTask(repo, env, prompt = "say hello") {
   return result;
 }
 
+// An open connection keeps a broker from going idle, so a test can check it is still
+// running without racing its idle timeout.
+async function holdBrokerOpen(endpoint) {
+  const socket = net.createConnection({ path: endpoint.replace(/^unix:/, "") });
+  await new Promise((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+  return () => new Promise((resolve) => socket.end(resolve));
+}
+
 test("a job does not reuse a broker that started before the latest login, and the old broker is left to exit", async () => {
   const { env, authFile } = fixture("review-ok", { CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS: "3000" });
   fs.writeFileSync(authFile, JSON.stringify({ tokens: { refresh_token: "old" } }));
@@ -145,6 +157,8 @@ test("a job does not reuse a broker that started before the latest login, and th
   runTask(repo, env);
   const before = readBrokerRecord(repo, env);
   assert.ok(before?.pid && before.startedAt, "the broker record should say when it started");
+  // Held open until the check below, however long the second job takes.
+  const releaseOldBroker = await holdBrokerOpen(before.endpoint);
 
   await logInAgain(authFile);
   runTask(repo, env, "say hello again");
@@ -152,9 +166,14 @@ test("a job does not reuse a broker that started before the latest login, and th
   assert.ok(after?.pid && after.pid !== before.pid, "a fresh broker should serve the job");
   assert.ok(isAlive(before.pid), "the old broker must not be stopped by the new job");
 
+  // The new broker is held open too, so its own idle exit (which clears its record)
+  // cannot stand in for the old broker's.
+  const releaseNewBroker = await holdBrokerOpen(after.endpoint);
+  await releaseOldBroker();
   assert.ok(await waitFor(() => !isAlive(before.pid), 15000), "the old broker should exit by itself once idle");
   assert.equal(fs.existsSync(before.sessionDir), false, "the old broker should remove its own directory");
   assert.equal(readBrokerRecord(repo, env)?.pid, after.pid, "the old broker's exit must not clear the new record");
+  await releaseNewBroker();
 });
 
 test("a broker that started after the latest login is reused", async () => {

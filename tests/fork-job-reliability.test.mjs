@@ -206,40 +206,55 @@ test("a state update from another process waits for one in progress instead of b
   const workspace = makeTempDir();
   const markers = makeTempDir();
   const inside = path.join(markers, "a-inside");
+  const bTried = path.join(markers, "b-tried");
   const bDone = path.join(markers, "b-done");
   seedState(workspace, [
     { id: "task-a", status: "running", updatedAt: "2026-11-21T10:00:00.000Z" },
     { id: "task-b", status: "running", updatedAt: "2026-11-21T10:00:00.000Z" }
   ]);
 
-  // A starts a read-modify-write and pauses inside it until B has finished its own
-  // update, or two seconds pass. Without serialization B finishes at once, and A then
-  // writes back the state it read before B's update.
+  // A starts a read-modify-write and holds it until B has run into A's lock (B reports
+  // the failed attempt) or, with no lock to run into, has finished its own update. The
+  // two updates therefore really overlap: without serialization B finishes inside A's
+  // read-modify-write, and A then writes back the state it read before B's update.
   const a = startProbe(
     `import fs from "node:fs";
      import { updateState } from ${STATE};
-     const [workspace, inside, bDone] = process.argv.slice(1);
+     const [workspace, inside, bTried, bDone] = process.argv.slice(1);
      updateState(workspace, (state) => {
        fs.writeFileSync(inside, "");
-       const deadline = Date.now() + 2000;
-       while (!fs.existsSync(bDone) && Date.now() < deadline) {
-         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+       const deadline = Date.now() + 60000;
+       while (!fs.existsSync(bTried) && !fs.existsSync(bDone)) {
+         if (Date.now() > deadline) throw new Error("B never ran");
+         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
        }
        state.jobs.find((job) => job.id === "task-a").status = "completed";
      });`,
-    [workspace, inside, bDone]
+    [workspace, inside, bTried, bDone]
   );
   await waitFor(() => fs.existsSync(inside));
 
   probe(
     `import fs from "node:fs";
-     import { upsertJob } from ${STATE};
-     upsertJob(process.argv[1], { id: "task-b", status: "completed" });
-     fs.writeFileSync(process.argv[2], "");`,
-    [workspace, bDone]
+     import { resolveStateLockFile, upsertJob } from ${STATE};
+     const [workspace, bTried, bDone] = process.argv.slice(1);
+     const lockFile = resolveStateLockFile(workspace);
+     const realLink = fs.linkSync;
+     fs.linkSync = function (from, to) {
+       try {
+         return realLink.call(this, from, to);
+       } catch (error) {
+         if (to === lockFile && error?.code === "EEXIST") fs.writeFileSync(bTried, "");
+         throw error;
+       }
+     };
+     upsertJob(workspace, { id: "task-b", status: "completed" });
+     fs.writeFileSync(bDone, "");`,
+    [workspace, bTried, bDone]
   );
   const { code, stderr } = await a.exited;
   assert.equal(code, 0, stderr);
+  assert.ok(fs.existsSync(bTried), "B must have met A's lock: the updates did not overlap");
 
   const jobs = Object.fromEntries(readState(workspace).jobs.map((job) => [job.id, job.status]));
   assert.deepEqual(jobs, { "task-a": "completed", "task-b": "completed" });
@@ -426,9 +441,19 @@ test("a background worker waits briefly for a job file that is not there yet", a
   const repo = makeRepo();
   const { env } = fakeCodexEnv();
   const jobId = "task-mwzfxc11-late01";
+  const control = makeTempDir();
+  const events = path.join(control, "events.log");
+  fs.writeFileSync(events, "");
+  // The worker reports its first read of a job file that is missing; the file is
+  // written only after that, so the job can only run if the worker read it again.
   const worker = spawn(process.execPath, [SCRIPT, "task-worker", "--cwd", repo, "--job-id", jobId], {
     cwd: repo,
-    env: { ...process.env, ...env },
+    env: {
+      ...process.env,
+      ...env,
+      NODE_OPTIONS: `--import=${PRELOAD}`,
+      RACE_PRELOAD: JSON.stringify({ events, barriers: control, roles: { worker: { onMissingJobFile: true } } })
+    },
     stdio: ["ignore", "ignore", "pipe"]
   });
   let stderr = "";
@@ -437,7 +462,7 @@ test("a background worker waits briefly for a job file that is not there yet", a
   });
   const exited = new Promise((resolve) => worker.on("close", resolve));
 
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await waitFor(() => fs.readFileSync(events, "utf8").includes(`worker job-file-missing ${jobId}.json`));
   writeQueuedJob(repo, queuedJobRecord(repo, jobId));
   assert.equal(await exited, 0, stderr);
   assert.equal(readJobFile(repo, jobId).status, "completed");
@@ -641,13 +666,16 @@ test("status --wait reports a job whose log has not grown for --stall-ms as stal
   const longAgo = new Date(Date.now() - 20 * 60000);
   fs.utimesSync(job.logFile, longAgo, longAgo);
   const stateFile = path.join(stateDirOf(workspace), "state.json");
+  const jobFile = path.join(stateDirOf(workspace), "jobs", `${job.id}.json`);
   const before = fs.readFileSync(stateFile, "utf8");
+  const jobFileBefore = fs.readFileSync(jobFile);
 
   const waited = companionJson(["status", job.id, "--wait", "--stall-ms", "1000", "--timeout-ms", "4000"], { cwd: workspace });
   assert.equal(waited.status, 3, waited.stderr);
   assert.equal(waited.payload.waitOutcome, "stalled");
   assert.equal(waited.payload.job.status, "running");
   assert.equal(fs.readFileSync(stateFile, "utf8"), before, "a stalled job must not be changed");
+  assert.ok(fs.readFileSync(jobFile).equals(jobFileBefore), "a stalled job's file must not be changed");
 
   const text = companion(["status", job.id, "--wait", "--stall-ms", "1000", "--timeout-ms", "4000"], { cwd: workspace });
   assert.equal(text.status, 3);
@@ -696,6 +724,10 @@ test("--help documents waiting on a job and --cwd", () => {
   }
   assert.match(help.stdout, /status <job-id> --wait/);
   assert.match(help.stdout, /result \[job-id\] .*--cwd/);
+  assert.match(help.stdout, /--timeout-ms 0\s+checks once without waiting/);
+  assert.match(help.stdout, /cancel records the job as cancelled first/);
+  assert.match(help.stdout, /exits 0 once the cancel is recorded/);
+  assert.match(help.stdout, /more than one other workspace has that id/);
 });
 
 test("status, result and cancel find a job by its full id in another workspace", () => {
