@@ -30,8 +30,11 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
+  isFullJobId,
+  isTerminalJobStatus,
   listJobs,
   readJobFileIfPresent,
+  resolveJobLogFile,
   setConfig,
   upsertJob,
   withStateLock,
@@ -51,6 +54,7 @@ import {
   createJobProgressUpdater,
   createJobRecord,
   createProgressReporter,
+  JobAlreadyFinishedError,
   nowIso,
   runTrackedJob,
   SESSION_ID_ENV
@@ -679,26 +683,75 @@ function spawnDetachedTaskWorker(cwd, jobId) {
     stdio: "ignore",
     windowsHide: true
   });
+  // A spawn failure is reported as an 'error' event; without a listener it would crash
+  // this process after the launch was already reported.
+  child.on("error", () => {});
   child.unref();
   return child;
 }
 
+// Mark a background job failed in its job file, state.json and log, unless it already
+// finished. A worker that dies before running its job would otherwise leave it queued.
+function recordWorkerFailure(workspaceRoot, jobId, message) {
+  const logFile = withStateLock(workspaceRoot, () => {
+    const existing = readJobFileIfPresent(workspaceRoot, jobId);
+    if (existing && isTerminalJobStatus(existing.status)) {
+      return null;
+    }
+    const completedAt = nowIso();
+    const record = {
+      ...(existing ?? { id: jobId, kind: "task", jobClass: "task", title: "Codex Task", workspaceRoot }),
+      status: "failed",
+      phase: "failed",
+      pid: null,
+      errorMessage: message,
+      completedAt,
+      logFile: existing?.logFile ?? resolveJobLogFile(workspaceRoot, jobId)
+    };
+    const { request: _request, result: _result, rendered: _rendered, ...entry } = record;
+    writeJobFile(workspaceRoot, jobId, record);
+    upsertJob(workspaceRoot, entry);
+    return record.logFile;
+  });
+  appendLogLine(logFile, `Background worker failed: ${message}`);
+}
+
+// The worker reads this record when it starts, so the record is written first and the
+// worker spawned after. The worker records its own pid when it starts the job; the pid
+// recorded here (so cancel can stop a worker that has not got that far, and liveness
+// checks can tell a dead worker from a slow one) is only added while the job is still
+// queued without one, so it never overwrites what the worker wrote meanwhile.
 function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const child = spawnDetachedTaskWorker(cwd, job.id);
   const queuedRecord = {
     ...job,
     status: "queued",
     phase: "queued",
-    pid: child.pid ?? null,
-    pidStartedAt: child.pid ? readProcessStartTime(child.pid) : null,
+    pid: null,
+    pidStartedAt: null,
     logFile,
     request
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
   upsertJob(job.workspaceRoot, queuedRecord);
+
+  const child = spawnDetachedTaskWorker(cwd, job.id);
+  if (!child.pid) {
+    recordWorkerFailure(job.workspaceRoot, job.id, "Could not start the background worker process.");
+    throw new Error(`Could not start the background worker for ${job.id}.`);
+  }
+
+  const pidStartedAt = readProcessStartTime(child.pid);
+  withStateLock(job.workspaceRoot, () => {
+    const latest = readJobFileIfPresent(job.workspaceRoot, job.id);
+    if (latest?.status !== "queued" || latest.pid) {
+      return;
+    }
+    writeJobFile(job.workspaceRoot, job.id, { ...latest, pid: child.pid, pidStartedAt });
+    upsertJob(job.workspaceRoot, { id: job.id, pid: child.pid, pidStartedAt });
+  });
 
   return {
     payload: {
@@ -857,49 +910,84 @@ async function handleTransfer(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+const WORKER_JOB_FILE_WAIT_MS = 5000;
+
+// The launcher writes the job file before spawning the worker; the short wait only covers
+// a launcher from an older version, or a slow file system.
+async function waitForStoredJob(workspaceRoot, jobId) {
+  const deadline = Date.now() + WORKER_JOB_FILE_WAIT_MS;
+  for (;;) {
+    const storedJob = readJobFileIfPresent(workspaceRoot, jobId);
+    if (storedJob || Date.now() >= deadline) {
+      return storedJob;
+    }
+    await sleep(100);
+  }
+}
+
 async function handleTaskWorker(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
   });
 
-  if (!options["job-id"]) {
+  const jobId = options["job-id"];
+  if (!jobId) {
     throw new Error("Missing required --job-id for task-worker.");
+  }
+  if (!isFullJobId(jobId)) {
+    throw new Error(`Invalid job id for task-worker: ${jobId}.`);
   }
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
-  const storedJob = readStoredJob(workspaceRoot, options["job-id"]);
-  if (!storedJob) {
-    throw new Error(`No stored job found for ${options["job-id"]}.`);
-  }
-
-  const request = storedJob.request;
-  if (!request || typeof request !== "object") {
-    throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
-  }
-
-  const { logFile, progress } = createTrackedProgress(
-    {
-      ...storedJob,
-      workspaceRoot
-    },
-    {
-      logFile: storedJob.logFile ?? null
+  // Nobody sees this process's stderr (it is detached with stdio ignored), so any
+  // failure is written to the job itself.
+  try {
+    const storedJob = await waitForStoredJob(workspaceRoot, jobId);
+    if (!storedJob) {
+      throw new Error(`No stored job found for ${jobId}.`);
     }
-  );
-  await runTrackedJob(
-    {
-      ...storedJob,
-      workspaceRoot,
-      logFile
-    },
-    () =>
-      executeTaskRun({
-        ...request,
-        onProgress: progress
-      }),
-    { logFile }
-  );
+
+    const request = storedJob.request;
+    if (!request || typeof request !== "object") {
+      throw new Error(`Stored job ${jobId} is missing its task request payload.`);
+    }
+
+    const { logFile, progress } = createTrackedProgress(
+      {
+        ...storedJob,
+        workspaceRoot
+      },
+      {
+        logFile: storedJob.logFile ?? null
+      }
+    );
+    await runTrackedJob(
+      {
+        ...storedJob,
+        workspaceRoot,
+        logFile
+      },
+      () =>
+        executeTaskRun({
+          ...request,
+          onProgress: progress
+        }),
+      { logFile }
+    );
+  } catch (error) {
+    if (error instanceof JobAlreadyFinishedError) {
+      appendLogLine(error.job.logFile, error.message);
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    try {
+      recordWorkerFailure(workspaceRoot, jobId, message);
+    } catch {
+      // Keep the original error.
+    }
+    throw error;
+  }
 }
 
 async function handleStatus(argv) {

@@ -14,7 +14,8 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { makeTempDir } from "./helpers.mjs";
+import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LIB = path.join(ROOT, "plugins", "codex", "scripts", "lib");
@@ -123,6 +124,46 @@ function startTimeOf(pid) {
      console.log(JSON.stringify(readProcessStartTime(Number(process.argv[1]))));`,
     [String(pid)]
   ).trim();
+}
+
+function makeRepo() {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  return repo;
+}
+
+function fakeCodexEnv(behavior = "review-ok", extraPathDirs = []) {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, behavior);
+  const env = buildEnv(binDir);
+  if (extraPathDirs.length) {
+    env.PATH = `${extraPathDirs.join(":")}:${env.PATH}`;
+  }
+  return { env, binDir };
+}
+
+// A ps that, when asked about another process (as the launching companion asks about
+// the worker it just spawned), waits until a job file in holdDir says "completed", for
+// at most holdSeconds. The launcher's follow-up write then lands after the worker is done.
+function installHoldingPs(holdDir, holdSeconds = 8) {
+  const dir = makeTempDir();
+  writeExecutable(
+    path.join(dir, "ps"),
+    `#!/bin/sh
+if [ "$1" = "-p" ] && [ "$2" != "$PPID" ]; then
+  i=0
+  while [ $i -lt ${holdSeconds * 20} ] && ! grep -qs '"status": "completed"' "${holdDir}"/*.json; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+fi
+exec /bin/ps "$@"
+`
+  );
+  return dir;
 }
 
 function readState(workspace) {
@@ -295,4 +336,119 @@ test("a finished job file wins over a stale running entry in state.json, and the
   assert.equal(repaired.status, "completed");
   assert.equal(repaired.pid, null);
   assert.equal(repaired.completedAt, "2026-11-21T10:06:00.000Z");
+});
+
+test("a background worker never starts before its job file exists, and the launcher's late pid write does not undo its result", () => {
+  const repo = makeRepo();
+  const jobsDir = path.join(stateDirOf(repo), "jobs");
+  const { env } = fakeCodexEnv("review-ok", [installHoldingPs(jobsDir)]);
+
+  const launched = companionJson(["task", "--background", "investigate the failing test"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const jobId = launched.payload.jobId;
+
+  // The launcher has exited, after its late pid write. The job must be finished, not
+  // stuck in "queued" with a worker that found no job file.
+  const status = companionJson(["status", jobId], { cwd: repo, env });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(status.payload.job.status, "completed");
+  assert.equal(readJobFile(repo, jobId).status, "completed");
+  assert.equal(readState(repo).jobs.find((job) => job.id === jobId).status, "completed");
+});
+
+function queuedJobRecord(repo, id, extra = {}) {
+  const logFile = path.join(stateDirOf(repo), "jobs", `${id}.log`);
+  return {
+    id,
+    kind: "task",
+    kindLabel: "rescue",
+    title: "Codex Task",
+    workspaceRoot: repo,
+    jobClass: "task",
+    summary: "Investigate the failing test",
+    write: false,
+    createdAt: new Date().toISOString(),
+    status: "queued",
+    phase: "queued",
+    logFile,
+    request: { cwd: repo, model: null, effort: null, prompt: "investigate the failing test", write: false, resumeLast: false, jobId: id },
+    ...extra
+  };
+}
+
+function writeQueuedJob(repo, record) {
+  const { request, ...entry } = record;
+  writeJobs(repo, { stateJobs: [entry], jobFiles: { [record.id]: record }, logs: { [record.id]: "" } });
+}
+
+function runWorker(repo, jobId, env) {
+  return companion(["task-worker", "--cwd", repo, "--job-id", jobId], { cwd: repo, env });
+}
+
+test("a background worker waits briefly for a job file that is not there yet", async () => {
+  const repo = makeRepo();
+  const { env } = fakeCodexEnv();
+  const jobId = "task-mwzfxc11-late01";
+  const worker = spawn(process.execPath, [SCRIPT, "task-worker", "--cwd", repo, "--job-id", jobId], {
+    cwd: repo,
+    env: { ...process.env, ...env },
+    stdio: ["ignore", "ignore", "pipe"]
+  });
+  let stderr = "";
+  worker.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((resolve) => worker.on("close", resolve));
+
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  writeQueuedJob(repo, queuedJobRecord(repo, jobId));
+  assert.equal(await exited, 0, stderr);
+  assert.equal(readJobFile(repo, jobId).status, "completed");
+});
+
+test("a background worker that cannot start records the failure in the job file, state.json and the log", () => {
+  const repo = makeRepo();
+  const { env } = fakeCodexEnv();
+  const jobId = "task-mwzfxc11-noreq1";
+  const record = queuedJobRecord(repo, jobId);
+  delete record.request;
+  writeQueuedJob(repo, record);
+
+  const worker = runWorker(repo, jobId, env);
+  assert.notEqual(worker.status, 0);
+
+  const stored = readJobFile(repo, jobId);
+  assert.equal(stored.status, "failed");
+  assert.match(stored.errorMessage, /missing its task request/);
+  const entry = readState(repo).jobs.find((job) => job.id === jobId);
+  assert.equal(entry.status, "failed");
+  assert.match(entry.errorMessage, /missing its task request/);
+  assert.match(fs.readFileSync(record.logFile, "utf8"), /missing its task request/);
+});
+
+test("a background worker whose job file never appears records the failure", () => {
+  const repo = makeRepo();
+  const { env } = fakeCodexEnv();
+  const jobId = "task-mwzfxc11-gone01";
+  const worker = runWorker(repo, jobId, env);
+  assert.notEqual(worker.status, 0);
+
+  const stored = readJobFile(repo, jobId);
+  assert.equal(stored.status, "failed");
+  assert.match(stored.errorMessage, /No stored job found/);
+  assert.equal(readState(repo).jobs.find((job) => job.id === jobId)?.status, "failed");
+  assert.match(fs.readFileSync(path.join(stateDirOf(repo), "jobs", `${jobId}.log`), "utf8"), /No stored job found/);
+});
+
+test("a background worker does not run a job that was cancelled before it started", () => {
+  const repo = makeRepo();
+  const { env, binDir } = fakeCodexEnv();
+  const jobId = "task-mwzfxc11-cncl01";
+  writeQueuedJob(repo, queuedJobRecord(repo, jobId, { status: "cancelled", phase: "cancelled", errorMessage: "Cancelled by user." }));
+
+  const worker = runWorker(repo, jobId, env);
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.equal(readJobFile(repo, jobId).status, "cancelled");
+  assert.equal(readState(repo).jobs.find((job) => job.id === jobId).status, "cancelled");
+  assert.equal(fs.existsSync(path.join(binDir, "fake-codex-state.json")), false, "Codex must not have been started");
 });

@@ -340,6 +340,14 @@ export function generateJobId(prefix = "job") {
   return `${prefix}-${Date.now().toString(36)}-${random}`;
 }
 
+// A complete id as generateJobId makes it: a prefix such as task or review, a base-36
+// millisecond timestamp, and a short random part. It is also safe to use in a file name.
+const FULL_JOB_ID_PATTERN = /^[a-z]+-[0-9a-z]{8,}-[0-9a-z]{1,6}$/;
+
+export function isFullJobId(value) {
+  return typeof value === "string" && FULL_JOB_ID_PATTERN.test(value);
+}
+
 export function upsertJob(cwd, jobPatch) {
   return updateState(cwd, (state) => {
     const timestamp = nowIso();
