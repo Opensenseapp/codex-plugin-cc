@@ -194,13 +194,18 @@ export function renderJobFailureOutput(job) {
   return renderStoredJobResult({ ...job, status: "failed" }, null, { showOutputFile: false });
 }
 
+// What a cancelled job's output file holds: the same report `result` prints for it.
+export function renderJobCancelOutput(job) {
+  return renderStoredJobResult({ ...job, status: "cancelled" }, null, { showOutputFile: false });
+}
+
 // Save a finished job's output to its --output file, if it has one. Returns the fields
 // to record: the reason, when the file could not be written.
 function saveJobOutput(job, content) {
   if (!job.outputFile) {
     return {};
   }
-  const outputFileError = writeOutputFile(job.outputFile, content);
+  const outputFileError = writeOutputFile(job.outputFile, typeof content === "function" ? content() : content);
   if (outputFileError) {
     appendLogLine(job.logFile, `Could not write the output file ${job.outputFile}: ${outputFileError}`);
     return { outputFileError };
@@ -208,16 +213,37 @@ function saveJobOutput(job, content) {
   return {};
 }
 
-// Write a finished record unless the job was cancelled meanwhile, in its job file or
-// its state.json entry: a cancel wins.
-function recordFinishedJob(workspaceRoot, jobId, buildRecord, statePatch) {
-  withStateLock(workspaceRoot, () => {
-    const records = readJobRecords(workspaceRoot, jobId);
-    if (records.stored?.status === "cancelled" || records.entry?.status === "cancelled") {
-      return;
+function entryFromRecord(record) {
+  const { request: _request, result: _result, rendered: _rendered, ...entry } = record;
+  return entry;
+}
+
+// The one way a job is finished, by its runner, its worker, cancel or a status read
+// that finds its worker gone. Under the state lock, decide(records) returns what to
+// publish, or null to leave the job alone (most often: it has already finished). Its
+// --output file is written first, still under the lock, and a write that fails is kept
+// on the record as outputFileError; then the job file and its state.json entry are
+// written. So whichever outcome wins is the only one that writes the file, and anyone
+// who sees the job finished finds the file in place, or the reason it is missing.
+//
+// decide returns { record, output, entry }: record is the job file to write; output is
+// the file's content (or a function giving it); entry is the state.json patch, a
+// function that writes the entry itself, or omitted for the record read as an entry.
+export function finishJob(workspaceRoot, jobId, decide) {
+  return withStateLock(workspaceRoot, () => {
+    const decision = decide(readJobRecords(workspaceRoot, jobId));
+    if (!decision) {
+      return null;
     }
-    writeJobFile(workspaceRoot, jobId, buildRecord(records.stored));
-    upsertJob(workspaceRoot, { id: jobId, ...statePatch });
+    const saved = saveJobOutput(decision.record, decision.output);
+    const record = { ...decision.record, ...saved };
+    writeJobFile(workspaceRoot, jobId, record);
+    if (typeof decision.entry === "function") {
+      decision.entry(record, saved);
+    } else {
+      upsertJob(workspaceRoot, { ...(decision.entry ?? entryFromRecord(record)), ...saved, id: jobId });
+    }
+    return record;
   });
 }
 
@@ -253,67 +279,64 @@ export async function runTrackedJob(job, runner, options = {}) {
       ? { ...runnerExecution, ...failure, payload: { ...runnerExecution.payload, errorHint: failure.errorHint, errorKind: failure.errorKind } }
       : { ...runnerExecution, ...failure };
     delete execution.errorTexts;
-    // Written before the job is recorded as finished, so a caller that sees it finished
-    // can read the file at once.
-    const saved = saveJobOutput(runningRecord, appendErrorHint(execution.rendered, failure));
     const completedAt = nowIso();
-    recordFinishedJob(
-      job.workspaceRoot,
-      job.id,
-      () => ({
-        ...runningRecord,
-        status: completionStatus,
-        threadId: execution.threadId ?? null,
-        turnId: execution.turnId ?? null,
-        pid: null,
-        phase: completionStatus === "completed" ? "done" : "failed",
-        completedAt,
-        ...failure,
-        ...saved,
-        result: execution.payload,
-        rendered: execution.rendered
-      }),
-      {
-        status: completionStatus,
-        threadId: execution.threadId ?? null,
-        turnId: execution.turnId ?? null,
-        summary: execution.summary,
-        phase: completionStatus === "completed" ? "done" : "failed",
-        pid: null,
-        completedAt,
-        ...failure,
-        ...saved
-      }
+    const phase = completionStatus === "completed" ? "done" : "failed";
+    // A job finished meanwhile (cancelled, most often) keeps that outcome and its file.
+    finishJob(job.workspaceRoot, job.id, (records) =>
+      finishedJobRecord(records)
+        ? null
+        : {
+            record: {
+              ...runningRecord,
+              status: completionStatus,
+              threadId: execution.threadId ?? null,
+              turnId: execution.turnId ?? null,
+              pid: null,
+              phase,
+              completedAt,
+              ...failure,
+              result: execution.payload,
+              rendered: execution.rendered
+            },
+            output: () => appendErrorHint(execution.rendered, failure),
+            entry: {
+              status: completionStatus,
+              threadId: execution.threadId ?? null,
+              turnId: execution.turnId ?? null,
+              summary: execution.summary,
+              phase,
+              pid: null,
+              completedAt,
+              ...failure
+            }
+          }
     );
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const failure = describeJobFailure(errorMessage);
-    const saved = saveJobOutput(runningRecord, renderJobFailureOutput({ ...runningRecord, ...failure }));
     const completedAt = nowIso();
-    recordFinishedJob(
-      job.workspaceRoot,
-      job.id,
-      (existing) => ({
+    finishJob(job.workspaceRoot, job.id, (records) => {
+      if (finishedJobRecord(records)) {
+        return null;
+      }
+      const existing = records.stored;
+      const record = {
         ...(existing ?? runningRecord),
         status: "failed",
         phase: "failed",
         ...failure,
-        ...saved,
         pid: null,
         completedAt,
         logFile: options.logFile ?? job.logFile ?? existing?.logFile ?? null
-      }),
-      {
-        status: "failed",
-        phase: "failed",
-        pid: null,
-        ...failure,
-        ...saved,
-        completedAt
-      }
-    );
+      };
+      return {
+        record,
+        output: () => renderJobFailureOutput({ ...runningRecord, ...failure }),
+        entry: { status: "failed", phase: "failed", pid: null, ...failure, completedAt }
+      };
+    });
     throw error;
   }
 }

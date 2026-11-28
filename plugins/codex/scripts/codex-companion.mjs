@@ -24,7 +24,7 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { readTaskPrompt } from "./lib/task-prompt.mjs";
-import { resolveOutputFile, writeOutputFile } from "./lib/output-file.mjs";
+import { resolveOutputFile } from "./lib/output-file.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, isSameProcess, probeRecordedProcess, readProcessStartTime, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
@@ -62,10 +62,12 @@ import {
   createJobLogFile,
   describeJobFailure,
   createJobProgressUpdater,
+  finishJob,
   createJobRecord,
   createProgressReporter,
   JobAlreadyFinishedError,
   nowIso,
+  renderJobCancelOutput,
   renderJobFailureOutput,
   runTrackedJob,
   SESSION_ID_ENV
@@ -840,34 +842,26 @@ function spawnDetachedTaskWorker(cwd, jobId) {
 
 // Mark a background job failed in its job file, state.json and log, unless it already
 // finished. A worker that dies before running its job would otherwise leave it queued.
+// Its --output file is written before the failure is published (finishJob).
 function recordWorkerFailure(workspaceRoot, jobId, message) {
-  const failed = withStateLock(workspaceRoot, () => {
-    const records = readJobRecords(workspaceRoot, jobId);
+  const failed = finishJob(workspaceRoot, jobId, (records) => {
     if (finishedJobRecord(records)) {
       return null;
     }
     const existing = records.stored;
-    const completedAt = nowIso();
     const record = {
       ...(existing ?? { id: jobId, kind: "task", jobClass: "task", title: "Codex Task", workspaceRoot }),
       status: "failed",
       phase: "failed",
       pid: null,
       ...describeJobFailure(message),
-      completedAt,
+      completedAt: nowIso(),
       logFile: existing?.logFile ?? resolveJobLogFile(workspaceRoot, jobId)
     };
-    const { request: _request, result: _result, rendered: _rendered, ...entry } = record;
-    writeJobFile(workspaceRoot, jobId, record);
-    upsertJob(workspaceRoot, entry);
-    return record;
+    return { record, output: () => renderJobFailureOutput({ ...record, outputFile: null }) };
   });
-  if (!failed) {
-    return;
-  }
-  appendLogLine(failed.logFile, `Background worker failed: ${message}`);
-  if (failed.outputFile) {
-    writeOutputFile(failed.outputFile, renderJobFailureOutput({ ...failed, outputFile: null }));
+  if (failed) {
+    appendLogLine(failed.logFile, `Background worker failed: ${message}`);
   }
 }
 
@@ -1281,12 +1275,14 @@ async function handleCancel(argv) {
   // The cancel is decided and recorded first, under the state lock, from what is on
   // disk then, before anything is interrupted or signalled. A reader that then sees the
   // runner die finds the job cancelled, never failed, and a runner that finishes
-  // meanwhile leaves the cancel in place.
-  const decision = withStateLock(workspaceRoot, () => {
-    const records = readJobRecords(workspaceRoot, job.id);
+  // meanwhile leaves the cancel in place. Its --output file gets the cancelled outcome,
+  // written before the cancel is published (finishJob), and the runner leaves it alone.
+  const decision = {};
+  const cancelledRecord = finishJob(workspaceRoot, job.id, (records) => {
     const finished = finishedJobRecord(records);
     if (finished) {
-      return { finished };
+      decision.finished = finished;
+      return null;
     }
     const current = overlayStoredJob(records.entry ?? job, records.stored);
     const completedAt = nowIso();
@@ -1298,14 +1294,15 @@ async function handleCancel(argv) {
       completedAt,
       cancelledAt: completedAt
     };
-    writeJobFile(workspaceRoot, job.id, { ...(records.stored ?? current), ...cancelled });
-    if (records.entry) {
-      upsertJob(workspaceRoot, { id: job.id, ...cancelled });
-    } else {
-      const { request: _request, result: _result, rendered: _rendered, ...entry } = { ...(records.stored ?? current), ...cancelled };
-      upsertJob(workspaceRoot, entry);
-    }
-    return { target: current, cancelled };
+    decision.target = current;
+    decision.cancelled = cancelled;
+    const record = { ...(records.stored ?? current), ...cancelled };
+    return {
+      record,
+      output: () => renderJobCancelOutput({ ...record, outputFile: null }),
+      // Without an entry, the record read as one is added.
+      entry: records.entry ? cancelled : undefined
+    };
   });
   if (decision.finished) {
     throw new Error(`Job ${job.id} is already ${decision.finished.status}; there is nothing to cancel.`);
@@ -1346,7 +1343,9 @@ async function handleCancel(argv) {
     title: target.title,
     turnInterruptAttempted: interrupt.attempted,
     turnInterrupted: interrupt.interrupted,
-    ...(runnerSignalError ? { runnerSignalError } : {})
+    ...(runnerSignalError ? { runnerSignalError } : {}),
+    ...(cancelledRecord?.outputFile ? { outputFile: cancelledRecord.outputFile } : {}),
+    ...(cancelledRecord?.outputFileError ? { outputFileError: cancelledRecord.outputFileError } : {})
   };
 
   outputCommandResult(payload, renderCancelReport(nextJob), options.json);

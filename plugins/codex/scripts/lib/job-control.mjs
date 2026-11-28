@@ -11,12 +11,10 @@ import {
   readJobFileIfPresent,
   resolveJobFile,
   updateState,
-  withStateLock,
-  writeJobFile
+  withStateLock
 } from "./state.mjs";
-import { writeOutputFile } from "./output-file.mjs";
 import { probeRecordedProcess } from "./process.mjs";
-import { appendLogLine, nowIso, renderJobFailureOutput, SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { appendLogLine, finishJob, nowIso, renderJobFailureOutput, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
@@ -175,27 +173,34 @@ function repairStateEntry(workspaceRoot, job) {
   });
 }
 
+// Write a changed view back, and return the job as it now reads. A job found dead is
+// finished through finishJob: the worker died before it could write the job's --output
+// file, so that is written first, and a write error is kept on the job.
 function persistJobView(workspaceRoot, view) {
-  if (view.reconciled) {
-    const { job, stored } = view;
-    writeJobFile(workspaceRoot, job.id, {
-      ...(stored ?? job),
-      status: job.status,
-      phase: job.phase,
-      pid: null,
-      errorMessage: job.errorMessage,
-      completedAt: job.completedAt
-    });
+  if (!view.reconciled) {
+    repairStateEntry(workspaceRoot, view.job);
+    return view.job;
   }
-  repairStateEntry(workspaceRoot, view.job);
-  if (view.reconciled) {
-    appendLogLine(view.job.logFile, `Marked failed: ${view.reconciled}`);
-    // The worker died before it could write the job's --output file.
-    const outputFile = view.stored?.outputFile ?? view.job.outputFile;
-    if (outputFile) {
-      writeOutputFile(outputFile, renderJobFailureOutput({ ...(view.stored ?? {}), ...view.job, outputFile: null }));
+  const { job, stored } = view;
+  let saved = {};
+  const record = {
+    ...(stored ?? job),
+    status: job.status,
+    phase: job.phase,
+    pid: null,
+    errorMessage: job.errorMessage,
+    completedAt: job.completedAt
+  };
+  finishJob(workspaceRoot, job.id, () => ({
+    record: { ...record, outputFile: stored?.outputFile ?? job.outputFile },
+    output: () => renderJobFailureOutput({ ...(stored ?? {}), ...job, outputFile: null }),
+    entry: (_record, fields) => {
+      saved = fields;
+      repairStateEntry(workspaceRoot, { ...job, ...fields });
     }
-  }
+  }));
+  appendLogLine(job.logFile, `Marked failed: ${view.reconciled}`);
+  return { ...job, ...saved };
 }
 
 // A job file read as an index entry: what state.json would hold for it.
@@ -259,10 +264,7 @@ function refreshJob(workspaceRoot, entry, options) {
           return latest;
         }
         const next = currentJobView(workspaceRoot, latest, options);
-        if (next.job !== latest) {
-          persistJobView(workspaceRoot, next);
-        }
-        return next.job;
+        return next.job !== latest ? persistJobView(workspaceRoot, next) : next.job;
       },
       { timeoutMs: lockTimeoutMs }
     );

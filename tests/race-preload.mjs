@@ -15,6 +15,16 @@
 //                     until the job file says completed instead.
 //   beforeRegister    worker: before its first attempt to take the state lock, block.
 //   onMissingJobFile  worker: report the first read of a job file that is not there.
+//   afterRecord       cancel: once it has written the job file as cancelled, block right
+//                     after it next releases the state lock (before it interrupts or
+//                     signals anything).
+//
+// observeOutput (top level, for every process given the preload, whatever its role): an
+// --output path. Each rename onto it reports "<name> output-write <first line>". Each
+// rename that publishes a job file with a finished status reports "<name> terminal
+// <json>", where the JSON holds the job's id, status and outputFileError and what the
+// output file held at that instant (null when it did not exist). <name> is the role, or
+// the command's first argument.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -34,16 +44,20 @@ const role = !config
         ? "cancel"
         : null;
 const hooks = (role && config.roles?.[role]) || null;
+const name = role ?? process.argv[2] ?? "node";
 
 const realAppendFileSync = fs.appendFileSync;
 const realExistsSync = fs.existsSync;
 const realReadFileSync = fs.readFileSync;
 const realLinkSync = fs.linkSync;
+const realRenameSync = fs.renameSync;
+const realUnlinkSync = fs.unlinkSync;
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 const BARRIER_LIMIT_MS = 60000;
+const FINISHED = new Set(["completed", "failed", "cancelled"]);
 
 function emit(event) {
-  realAppendFileSync(config.events, `${role} ${event}\n`);
+  realAppendFileSync(config.events, `${name} ${event}\n`);
 }
 
 function waitUntil(predicate, what) {
@@ -137,4 +151,57 @@ if (hooks?.onMissingJobFile) {
       throw error;
     }
   };
+}
+
+function readOrNull(file) {
+  try {
+    return realReadFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+let wroteCancelled = false;
+if (config?.observeOutput || hooks?.afterRecord) {
+  fs.renameSync = function renameSync(from, to) {
+    const target = String(to);
+    if (config.observeOutput && target === config.observeOutput) {
+      emit(`output-write ${JSON.stringify(String(readOrNull(from) ?? "").split("\n")[0])}`);
+    } else if (target.endsWith(".json") && path.basename(path.dirname(target)) === "jobs") {
+      let record = null;
+      try {
+        record = JSON.parse(readOrNull(from) ?? "null");
+      } catch {
+        record = null;
+      }
+      if (record && FINISHED.has(record.status)) {
+        if (record.status === "cancelled") {
+          wroteCancelled = true;
+        }
+        if (config.observeOutput) {
+          emit(
+            `terminal ${JSON.stringify({ id: record.id, status: record.status, outputFileError: record.outputFileError ?? null, output: readOrNull(config.observeOutput) })}`
+          );
+        }
+      }
+    }
+    return realRenameSync.call(this, from, to);
+  };
+}
+
+if (hooks?.afterRecord) {
+  let paused = false;
+  fs.unlinkSync = function unlinkSync(file, ...rest) {
+    const result = realUnlinkSync.call(this, file, ...rest);
+    if (wroteCancelled && !paused && path.basename(String(file)) === "state.lock") {
+      paused = true;
+      emit("recorded");
+      waitForToken(hooks.afterRecord);
+    }
+    return result;
+  };
+}
+
+if (config?.observeOutput || hooks?.afterRecord) {
+  syncBuiltinESMExports();
 }

@@ -535,6 +535,31 @@ rl.on("line", (line) => {
           break;
         }
 
+        if (BEHAVIOR === "gated-task") {
+          // The turn stays open until the file FAKE_CODEX_GATE exists. It then completes,
+          // or fails with FAKE_CODEX_FINAL_ERROR when the file says "fail".
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          const gate = process.env.FAKE_CODEX_GATE;
+          const poll = setInterval(() => {
+            if (!fs.existsSync(gate)) {
+              return;
+            }
+            clearInterval(poll);
+            if (fs.readFileSync(gate, "utf8").trim() === "fail") {
+              const text = process.env.FAKE_CODEX_FINAL_ERROR || "Codex failed.";
+              send({ method: "error", params: { threadId: thread.id, turnId, willRetry: false, error: { message: text } } });
+              send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "failed", { message: text }) } });
+              return;
+            }
+            send({
+              method: "item/completed",
+              params: { threadId: thread.id, turnId, item: { type: "agentMessage", id: "msg_" + turnId, text: "Handled the requested task.\\nTask prompt accepted.", phase: "final_answer" } }
+            });
+            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+          }, 20);
+          break;
+        }
+
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
           : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
