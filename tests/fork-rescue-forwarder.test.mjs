@@ -62,7 +62,7 @@ test("a stalled job gets a bounded further wait, then a stalled notice with its 
 test("the rescue agent returns `result` stdout verbatim and never relaunches, retries or cancels", () => {
   assert.match(agent, /codex-companion\.mjs" result <job-id>/);
   assert.match(agent, /return its stdout exactly as-is, whether the job completed, failed or was cancelled/i);
-  assert.match(agent, /Never launch a second task, retry, or cancel/i);
+  assert.match(agent, /Never relaunch or retry the `task` launch, and never cancel/i);
   assert.match(agent, /`status --wait` and `result` only for the job you launched/i);
   assert.doesNotMatch(agent, /Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`/);
   // Every other rule stays.
@@ -145,4 +145,51 @@ test("the forwarder's commands, run as the agent runs them, return Codex's outpu
   assert.match(result.stdout, /Handled the requested task/);
   const codexState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
   assert.match(codexState.lastTurnStart.prompt, /\$\(echo not run\)/, "the heredoc must pass the text verbatim");
+});
+
+// An independent review found that the forwarder returned nothing after two status calls
+// that printed no JSON, although the job it launched was still running: "No job" and an
+// ambiguous id exit 1 with an error on stderr and no JSON, and an interrupted call prints
+// nothing. And `/codex:rescue --cwd <dir>` looked for a thread to resume in the current
+// workspace, not in <dir>.
+test("the rescue agent tells a command error from a job outcome, retries status a bounded number of times, then reports the job", () => {
+  assert.match(agent, /gives a \*\*job outcome\*\* only when its stdout is one JSON object with a `waitOutcome` field/i);
+  assert.match(agent, /Anything else is a \*\*command error\*\*, not a job outcome/i);
+  assert.match(agent, /`No job <id> in any Codex workspace`/);
+  assert.match(agent, /`Job <id> is recorded in N workspaces`/);
+  assert.match(agent, /at most 3 attempts/i);
+  assert.match(agent, /return the wait-error notice/i);
+  // The notice names the job and the exact commands to follow it up.
+  assert.match(agent, /Codex job <job-id> was launched, but its outcome could not be read/);
+  assert.match(agent, /codex-companion\.mjs" status <job-id> --json/);
+  assert.match(agent, /codex-companion\.mjs" result <job-id>/);
+  assert.match(agent, /Once a job is launched, never return an empty response/i);
+  // "Never retry" is about the task launch only.
+  assert.match(agent, /Re-running a `status` or `result` call for the job you launched, as the procedure allows, is not a retry/i);
+  assert.doesNotMatch(agent, /Never launch a second task, retry, or cancel/i);
+  assert.doesNotMatch(agent, /If that prints no JSON either, return nothing/i);
+
+  assert.match(skill, /is a command error, not a job outcome/i);
+  assert.match(skill, /at most 3 attempts/i);
+  assert.match(skill, /never retry the launch/i);
+  assert.match(rescue, /relaunch or retry the task/i);
+  assert.doesNotMatch(rescue, /read the job log, retry, relaunch/);
+});
+
+test("the command errors the forwarder must not take for outcomes print no waitOutcome", () => {
+  const env = { ...process.env, CLAUDE_PLUGIN_DATA: fs.mkdtempSync(path.join("/tmp", "cxf-data-")) };
+  const missing = spawnSync(process.execPath, [SCRIPT, "status", "task-mwzfxc11-none01", "--wait", "--timeout-ms", "0", "--json"], {
+    cwd: fs.mkdtempSync(path.join("/tmp", "cxf-ws-")),
+    env,
+    encoding: "utf8"
+  });
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout.trim(), "", "an unknown job prints no JSON");
+  assert.match(missing.stderr, /No job task-mwzfxc11-none01 in any Codex workspace/);
+});
+
+test("/codex:rescue --cwd looks for a thread to resume in that directory's workspace", () => {
+  assert.match(rescue, /task-resume-candidate \[--cwd <dir>\] --json/);
+  assert.match(rescue, /When the request has `--cwd <dir>`, add the same `--cwd <dir>`/);
+  assert.doesNotMatch(rescue, /task-resume-candidate --json\n/);
 });

@@ -34,6 +34,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" result <job-id>
 - The exit code is 0 completed, 1 failed or cancelled, 2 timed out with the job still running, 3 stalled. Read `waitOutcome` from the JSON rather than treating a non-zero exit as an error.
 - On `stalled` (the job's log has not grown for 10 minutes), add `--stall-ms 1800000` to later status calls. A second `stalled` with that setting means the log has been idle for 30 minutes: stop waiting and report it; the job is left running.
 - Once `waitOutcome` is `completed`, `failed` or `cancelled`, run `result <job-id>` and return its stdout as-is.
+- A call whose stdout is not one JSON object with a `waitOutcome` field (no JSON, cut-off output, `No job <id> in any Codex workspace`, `Job <id> is recorded in N workspaces`) is a command error, not a job outcome. Repeat it, at most 3 attempts in a row (the same for a `result` call that fails); then report the job id with the `status <job-id> --json` and `result <job-id>` commands. Once a job is launched, never return an empty response.
 
 Task options:
 - `--write` runs Codex in its workspace-write sandbox. Without it Codex runs read-only and cannot write report files or run tests.
@@ -44,7 +45,7 @@ Task options:
 Execution rules:
 - The rescue subagent is a forwarder, not an orchestrator. Its only job is to launch `task` once, wait for that job, and return the `result` stdout unchanged.
 - Prefer the helper over hand-rolled `git`, direct Codex CLI strings, or any other Bash activity.
-- From `codex:codex-rescue`, call `status --wait` and `result` only for the job it launched. Never call `setup`, `review`, `adversarial-review` or `cancel`, never launch a second task, and never retry.
+- From `codex:codex-rescue`, call `status --wait` and `result` only for the job it launched. Never call `setup`, `review`, `adversarial-review` or `cancel`, never launch a second task, and never retry the launch. Repeating a `status` or `result` call that errored is allowed, as above.
 - Use `task` for every rescue request, including diagnosis, planning, research, and explicit fix requests.
 - You may use the `gpt-5-4-prompting` skill to rewrite the user's request into a tighter Codex prompt before the single `task` launch.
 - That prompt drafting is the only Claude-side work allowed. Do not inspect the repo, solve the task yourself, or add independent analysis outside the forwarded prompt text.
@@ -73,7 +74,7 @@ Safety rules:
 - Preserve the user's task text as-is apart from stripping routing flags.
 - Do not inspect the repository, read files, grep, read the job log, summarize output, or do any work of your own beyond launching, waiting and fetching the result.
 - Return the stdout of the `result` command exactly as-is.
-- If the launch fails or Codex cannot be invoked, return nothing.
+- If the launch fails or Codex cannot be invoked, return nothing: there is no job id, so no job to report.
 
 Failure hints:
 - When a job fails with a known Codex error, `status`, `result`, the `--wait` output and foreground output add a `Hint:` line beside the original error text, which is kept verbatim. With `--json` the job carries `errorHint` and `errorKind`.

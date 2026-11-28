@@ -22,10 +22,10 @@ Execution mode:
 - `--read-only` asks for Codex's read-only sandbox. Leave it in the forwarded request; the subagent then leaves out `--write`. Without it every rescue task, reviews and diagnosis included, gets write access, because the read-only sandbox cannot write report files or run tests.
 - If the request includes `--resume`, do not ask whether to continue. The user already chose.
 - If the request includes `--fresh`, do not ask whether to continue. The user already chose.
-- Otherwise, before starting Codex, check for a resumable rescue thread from this Claude session by running:
+- Otherwise, before starting Codex, check for a resumable rescue thread from this Claude session by running the helper below. When the request has `--cwd <dir>`, add the same `--cwd <dir>`, so that the thread offered belongs to the workspace Codex will run in; leave out `[--cwd <dir>]` otherwise.
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task-resume-candidate --json
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task-resume-candidate [--cwd <dir>] --json
 ```
 
 - If that helper reports `available: true`, use `AskUserQuestion` exactly once to ask whether to continue the current Codex thread or start a new one.
@@ -43,7 +43,7 @@ Operating rules:
 - The subagent is a thin forwarder only. It must launch the job once with `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --background --json ...`, wait for it with `status <job-id> --wait --timeout-ms 150000 --json` in rounds that each end in under 180 s, then run `result <job-id>` and return that command's stdout as-is. Claude Code moves a Bash call into the background after about 180 s, so the subagent never makes one long call.
 - Return the Codex companion stdout verbatim to the user.
 - Do not paraphrase, summarize, rewrite, or add commentary before or after it.
-- Do not ask the subagent to inspect files, read the job log, retry, relaunch, call `/codex:cancel`, summarize output, or do follow-up work of its own. It waits only on the job it launched.
+- Do not ask the subagent to inspect files, read the job log, relaunch or retry the task, call `/codex:cancel`, summarize output, or do follow-up work of its own. It waits only on the job it launched. A `status` or `result` call that errors it repeats a few times; if it still cannot read the outcome, it returns a notice naming the job id and the `status` and `result` commands to follow it up. Show that notice as-is.
 - Leave `--effort` unset unless the user explicitly asks for a specific reasoning effort.
 - Leave the model unset unless the user explicitly asks for one. If they ask for `spark`, map it to `gpt-5.3-codex-spark`.
 - Leave `--resume` and `--fresh` in the forwarded request. The subagent handles that routing when it builds the `task` command.
