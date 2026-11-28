@@ -34,6 +34,8 @@ const STORED_LIFECYCLE_FIELDS = [
   "completedAt",
   "cancelledAt",
   "errorMessage",
+  "errorHint",
+  "errorKind",
   "logFile",
   "updatedAt"
 ];

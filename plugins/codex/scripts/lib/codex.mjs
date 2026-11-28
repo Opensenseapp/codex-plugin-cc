@@ -28,6 +28,7 @@
  *   reviewText: string,
  *   reasoningSummary: string[],
  *   error: unknown,
+ *   errorMessages: string[],
  *   messages: Array<{ lifecycle: string, phase: string | null, text: string }>,
  *   fileChanges: ThreadItem[],
  *   commandExecutions: ThreadItem[],
@@ -354,11 +355,21 @@ function createTurnCaptureState(threadId, options = {}) {
     reviewText: "",
     reasoningSummary: [],
     error: null,
+    // Every error the turn reported, in order: Codex sends one per reconnect attempt
+    // before the final one, and the hint table looks at all of them.
+    errorMessages: [],
     messages: [],
     fileChanges: [],
     commandExecutions: [],
     onProgress: options.onProgress ?? null
   };
+}
+
+function recordErrorMessage(state, message) {
+  const text = typeof message === "string" ? message.trim() : "";
+  if (text && state.errorMessages.at(-1) !== text) {
+    state.errorMessages.push(text);
+  }
 }
 
 function clearCompletionTimer(state) {
@@ -381,6 +392,7 @@ function completeTurn(state, turn = null, options = {}) {
     if (!state.turnId) {
       state.turnId = turn.id;
     }
+    recordErrorMessage(state, turn.error?.message);
   } else if (!state.finalTurn) {
     state.finalTurn = {
       id: state.turnId ?? "inferred-turn",
@@ -566,6 +578,7 @@ function applyTurnNotification(state, message) {
       break;
     case "error":
       state.error = message.params.error;
+      recordErrorMessage(state, message.params.error?.message);
       emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
       break;
     case "turn/completed":
@@ -1186,6 +1199,7 @@ export async function runAppServerReview(cwd, options = {}) {
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
       error: turnState.error,
+      errorMessages: turnState.errorMessages,
       stderr: cleanCodexStderr(client.stderr)
     };
   });
@@ -1287,6 +1301,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
       error: turnState.error,
+      errorMessages: turnState.errorMessages,
       stderr: cleanCodexStderr(client.stderr),
       fileChanges: turnState.fileChanges,
       touchedFiles: collectTouchedFiles(turnState.fileChanges),

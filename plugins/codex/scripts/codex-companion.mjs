@@ -52,9 +52,11 @@ import {
   resolveResultJob,
   sortJobsNewestFirst
 } from "./lib/job-control.mjs";
+import { classifyCodexError } from "./lib/error-hints.mjs";
 import {
   appendLogLine,
   createJobLogFile,
+  describeJobFailure,
   createJobProgressUpdater,
   createJobRecord,
   createProgressReporter,
@@ -65,6 +67,7 @@ import {
 } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
+  appendErrorHint,
   renderNativeReviewResult,
   renderReviewResult,
   renderStoredJobResult,
@@ -453,6 +456,19 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
+// For a run that did not complete: its error text, verbatim, and every text the hint
+// table should look at (runTrackedJob classifies them).
+function describeRunFailure(result, failureMessage) {
+  if (result.status === 0) {
+    return {};
+  }
+  const errorMessage = String(failureMessage ?? "").trim() || null;
+  return {
+    errorMessage,
+    errorTexts: [...(result.errorMessages ?? []), errorMessage, result.stderr]
+  };
+}
+
 async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -500,7 +516,8 @@ async function executeReviewRun(request) {
       summary: firstMeaningfulLine(result.reviewText, `${reviewName} completed.`),
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
-      targetLabel: target.label
+      targetLabel: target.label,
+      ...describeRunFailure(result, result.error?.message ?? result.turn?.error?.message ?? result.stderr)
     };
   }
 
@@ -558,7 +575,8 @@ async function executeReviewRun(request) {
     summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
-    targetLabel: context.target.label
+    targetLabel: context.target.label,
+    ...describeRunFailure(result, failureMessage)
   };
 }
 
@@ -600,7 +618,7 @@ async function executeTaskRun(request) {
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
-  const failureMessage = result.error?.message ?? result.stderr ?? "";
+  const failureMessage = result.error?.message ?? result.turn?.error?.message ?? result.stderr ?? "";
   const rendered = renderTaskResult(
     {
       rawOutput,
@@ -630,7 +648,8 @@ async function executeTaskRun(request) {
     summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
     jobTitle: taskMetadata.title,
     jobClass: "task",
-    write: Boolean(request.write)
+    write: Boolean(request.write),
+    ...describeRunFailure(result, failureMessage)
   };
 }
 
@@ -757,7 +776,7 @@ async function runForegroundCommand(job, runner, options = {}) {
     stderr: !options.json
   });
   const execution = await runTrackedJob(job, () => runner(progress), { logFile });
-  outputResult(options.json ? execution.payload : execution.rendered, options.json);
+  outputResult(options.json ? execution.payload : appendErrorHint(execution.rendered, execution), options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
   }
@@ -794,7 +813,7 @@ function recordWorkerFailure(workspaceRoot, jobId, message) {
       status: "failed",
       phase: "failed",
       pid: null,
-      errorMessage: message,
+      ...describeJobFailure(message),
       completedAt,
       logFile: existing?.logFile ?? resolveJobLogFile(workspaceRoot, jobId)
     };
@@ -1291,5 +1310,9 @@ async function main() {
 main().catch((error) => {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`${message}\n`);
+  const classified = classifyCodexError([message]);
+  if (classified) {
+    process.stderr.write(`Hint: ${classified.hint}\n`);
+  }
   process.exitCode = 1;
 });

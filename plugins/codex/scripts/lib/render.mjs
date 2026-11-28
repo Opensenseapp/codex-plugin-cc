@@ -132,6 +132,9 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.status === "failed" && job.errorMessage) {
     lines.push(`  Error: ${job.errorMessage}`);
   }
+  if (job.status === "failed" && job.errorHint) {
+    lines.push(`  Hint: ${job.errorHint}`);
+  }
   if (options.showElapsed && job.elapsed) {
     lines.push(`  Elapsed: ${job.elapsed}`);
   }
@@ -414,7 +417,31 @@ export function renderJobStatusReport(job, options = {}) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+// A failed job's hint (see error-hints.mjs) goes after its output, with the original
+// error text beside it when the output does not already show that text verbatim.
+export function appendErrorHint(output, failure = {}) {
+  const text = String(output ?? "");
+  if (!failure?.errorHint) {
+    return text;
+  }
+  const lines = [];
+  const errorMessage = String(failure.errorMessage ?? "").trim();
+  if (errorMessage && !text.includes(errorMessage)) {
+    lines.push(`Codex error: ${errorMessage}`);
+  }
+  lines.push(`Hint: ${failure.errorHint}`);
+  return `${text.trimEnd()}${text.trim() ? "\n\n" : ""}${lines.join("\n")}\n`;
+}
+
 export function renderStoredJobResult(job, storedJob) {
+  const failure =
+    job.status === "failed"
+      ? { errorMessage: storedJob?.errorMessage ?? job.errorMessage, errorHint: storedJob?.errorHint ?? job.errorHint }
+      : {};
+  return appendErrorHint(renderStoredJobOutput(job, storedJob), failure);
+}
+
+function renderStoredJobOutput(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const resumeCommand = threadId ? `codex resume ${threadId}` : null;
   if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {

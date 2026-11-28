@@ -9,6 +9,7 @@ import {
   withStateLock,
   writeJobFile
 } from "./state.mjs";
+import { classifyCodexError } from "./error-hints.mjs";
 import { readProcessStartTime } from "./process.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -148,6 +149,16 @@ export class JobAlreadyFinishedError extends Error {
   }
 }
 
+// The error fields a failed job records: its error text, verbatim, and the hint for a
+// known Codex failure (see error-hints.mjs).
+export function describeJobFailure(errorMessage, texts = [errorMessage]) {
+  const classified = classifyCodexError(texts);
+  return {
+    errorMessage: errorMessage ?? null,
+    ...(classified ? { errorHint: classified.hint, errorKind: classified.kind } : {})
+  };
+}
+
 // Write a finished record unless the job was cancelled meanwhile: a cancel wins.
 function recordFinishedJob(workspaceRoot, jobId, buildRecord, statePatch) {
   withStateLock(workspaceRoot, () => {
@@ -180,8 +191,16 @@ export async function runTrackedJob(job, runner, options = {}) {
   });
 
   try {
-    const execution = await runner();
-    const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
+    const runnerExecution = await runner();
+    const completionStatus = runnerExecution.exitStatus === 0 ? "completed" : "failed";
+    const failure =
+      completionStatus === "failed"
+        ? describeJobFailure(runnerExecution.errorMessage ?? null, runnerExecution.errorTexts ?? [runnerExecution.errorMessage])
+        : {};
+    const execution = failure.errorHint
+      ? { ...runnerExecution, ...failure, payload: { ...runnerExecution.payload, errorHint: failure.errorHint, errorKind: failure.errorKind } }
+      : { ...runnerExecution, ...failure };
+    delete execution.errorTexts;
     const completedAt = nowIso();
     recordFinishedJob(
       job.workspaceRoot,
@@ -194,6 +213,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         pid: null,
         phase: completionStatus === "completed" ? "done" : "failed",
         completedAt,
+        ...failure,
         result: execution.payload,
         rendered: execution.rendered
       }),
@@ -204,13 +224,15 @@ export async function runTrackedJob(job, runner, options = {}) {
         summary: execution.summary,
         phase: completionStatus === "completed" ? "done" : "failed",
         pid: null,
-        completedAt
+        completedAt,
+        ...failure
       }
     );
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
+    const failure = describeJobFailure(errorMessage);
     const completedAt = nowIso();
     recordFinishedJob(
       job.workspaceRoot,
@@ -219,7 +241,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         ...(existing ?? runningRecord),
         status: "failed",
         phase: "failed",
-        errorMessage,
+        ...failure,
         pid: null,
         completedAt,
         logFile: options.logFile ?? job.logFile ?? existing?.logFile ?? null
@@ -228,7 +250,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         status: "failed",
         phase: "failed",
         pid: null,
-        errorMessage,
+        ...failure,
         completedAt
       }
     );

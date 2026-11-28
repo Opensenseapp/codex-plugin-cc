@@ -321,6 +321,10 @@ rl.on("line", (line) => {
         if (BEHAVIOR === "auth-run-fails") {
           throw new Error("authentication expired; run codex login");
         }
+        if (BEHAVIOR === "thread-start-error") {
+          // FAKE_CODEX_ERRORS: a JSON array of messages; the first is the request error.
+          throw new Error(JSON.parse(process.env.FAKE_CODEX_ERRORS || '["thread/start failed"]')[0]);
+        }
         if (requiresExperimental("persistExtendedHistory", message, state) || requiresExperimental("persistFullHistory", message, state)) {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
@@ -508,6 +512,25 @@ rl.on("line", (line) => {
                 message: "No tool output found for custom tool call call_test."
               })
             }
+          });
+          break;
+        }
+
+        if (BEHAVIOR === "turn-error") {
+          // FAKE_CODEX_ERRORS: a JSON array of error notifications for the turn, in order.
+          // Every one but the last is sent with willRetry, as Codex does while it
+          // reconnects; the turn then fails with the last.
+          const errors = JSON.parse(process.env.FAKE_CODEX_ERRORS || '["Codex failed."]');
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          errors.forEach((text, index) => {
+            send({
+              method: "error",
+              params: { threadId: thread.id, turnId, willRetry: index < errors.length - 1, error: { message: text } }
+            });
+          });
+          send({
+            method: "turn/completed",
+            params: { threadId: thread.id, turn: buildTurn(turnId, "failed", { message: errors[errors.length - 1] }) }
           });
           break;
         }
