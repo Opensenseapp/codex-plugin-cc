@@ -2,7 +2,7 @@
 
 ## Unreleased (Opensense fork)
 
-Job tracking fixes, from a week of real use (188 jobs).
+Job tracking and rescue fixes, from a week of real use (188 jobs).
 
 - **No launch race.** A background job's record, with its request, is written before its worker starts. The worker waits up to 5 seconds for it, does not run a job cancelled before it started, and records any failure to start as failed in the job file, `state.json` and the log. The launcher adds the worker's pid only while the job is still queued without one.
 - **No lost updates.** `state.json` updates are serialized by a lock file beside it. A lock whose holder is gone, or whose pid now names another process, is recovered; a live holder is waited for, for at most 10 seconds. A job file and its `state.json` entry change together under that lock, so a progress update or a finishing runner never undoes a cancel.
@@ -11,10 +11,32 @@ Job tracking fixes, from a week of real use (188 jobs).
 - **A real waiter.** `status <job-id> --wait` ends as soon as the job finishes, stops with `stalled` (leaving the job alone) when its log has not grown for `--stall-ms` (default 10 minutes), and reports `waitOutcome` in `--json`. Exit codes: 0 completed, 1 failed or cancelled, 2 timed out, 3 stalled. A timeout used to exit 0. `--help`, the status and result commands, the README and the runtime skill document it, and `--cwd`.
 - **Jobs from other checkouts.** status, result and cancel given a full job id also find it in another workspace's state, and otherwise say "No job <id> in any Codex workspace".
 - **Tests.** They no longer inherit the caller's Claude session variables or plugin data folder, so `npm test` passes inside a Claude Code session and leaves the live plugin's state alone.
+- **The rescue forwarder waits in short rounds.** Claude Code moves a Bash call into the background after about 180 s, whatever its timeout, so one long foreground `task` call produced an interim "still running" notice and then a second one (about 30 times last week).
+  - The agent launches once with `task --background --json` and reads `jobId`.
+  - It waits with `status <job-id> --wait --timeout-ms 150000 --json` on Bash calls with `timeout: 170000`, again while the outcome is `timeout`.
+  - On `stalled` it waits on with `--stall-ms 1800000`; a second stall returns a notice with the job id and log path.
+  - It then returns `result <job-id>` verbatim. It never relaunches, retries or cancels, and calls `status` and `result` only for its own job.
+- **Write access for every rescue task.** Reviews and diagnosis get `--write` too, since Codex's read-only sandbox cannot write report files or run tests (22 jobs last week). A "review only, do not modify files" instruction stays in the task text; `--read-only` asks for a read-only run.
+- **`task --output <file>`** saves the final output when a job ends, foreground or background, before the job is recorded as finished.
+  - Failed jobs write their error and hint, including a worker that could not start and one that died.
+  - The path must be absolute and outside the plugin's state folder, through symlinks too. Folders are created, and the file is written atomically with mode 0600.
+  - The path is on the job, in `task --background --json`, and in status and result; a write failure is recorded as `outputFileError` and never fails the job.
+  - `--help` and the runtime skill document it and `task --cwd <dir>`, which picks the directory Codex works, and under `--write` can write, in.
+- **Failure hints.** One table in `scripts/lib/error-hints.mjs` classifies four messages that sessions misread:
+  - a model "not supported when using Codex with a ChatGPT account" (an account or plan problem);
+  - an access token that "could not be refreshed" (a shared app-server holding an old login);
+  - content "flagged for possible cybersecurity risk" (a policy refusal; rephrase);
+  - `Reconnecting... 5/5` (the thread never connected; retry once).
+
+  A failed job stores `errorMessage`, verbatim, with `errorHint` and `errorKind`. status, result, the `--wait` output and foreground output show `Hint:` beside the error. A turn now keeps every error it reports, and a failed turn records its error text.
+- **No broker with an out-of-date login.** `broker.json` records `startedAt`.
+  - A broker that started before the latest change to `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) is not reused, nor is one whose turn failed with the stale-login message. The next job starts a fresh broker.
+  - The old broker is never stopped: it may still be running a turn, and it exits by itself once idle.
+  - setup's login check passes over it too.
 - **Changed files:**
   - `scripts/codex-companion.mjs` and `scripts/session-lifecycle-hook.mjs`;
-  - `scripts/lib/` `job-control.mjs`, `process.mjs`, `render.mjs`, `state.mjs` and `tracked-jobs.mjs`;
-  - `commands/status.md`, `commands/result.md` and `skills/codex-cli-runtime/SKILL.md`.
+  - `scripts/lib/` `app-server.mjs`, `app-server-protocol.d.ts`, `broker-lifecycle.mjs`, `codex.mjs`, `codex-home.mjs` (new), `error-hints.mjs` (new), `job-control.mjs`, `output-file.mjs` (new), `process.mjs`, `render.mjs`, `state.mjs` and `tracked-jobs.mjs`;
+  - `agents/codex-rescue.md`, `commands/rescue.md`, `commands/status.md`, `commands/result.md` and `skills/codex-cli-runtime/SKILL.md`.
 
 ## 1.1.0 (Opensense fork)
 

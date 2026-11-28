@@ -36,8 +36,8 @@ This file records every upstream PR we considered and what we decided.
 | [#399](https://github.com/openai/codex-plugin-cc/pull/399) | [Night Shift] Document --prompt-file for shell-safe prompt passing | Pgarciapg | Documents prompt passing for the rescue agent. **The fork instead uses a quoted heredoc on stdin** (see below). Reviewed at `49da37d`. |
 | [#319](https://github.com/openai/codex-plugin-cc/pull/319) | fix(codex-rescue): require Bash call unconditionally to stop fabricated forwarder output | mrlitong | The rescue agent must always call Codex, never answer itself. Reviewed at `5c1170c`. |
 | [#249](https://github.com/openai/codex-plugin-cc/pull/249) | fix: stop codex-rescue agent from swallowing task_ids | Shui-Zhou | The rescue agent treats incoming text as the task for Codex, not as instructions to itself. Its "pass `--background` through" line was replaced; see below. Reviewed at `87070c7`. |
-| [#325](https://github.com/openai/codex-plugin-cc/pull/325) | fix(rescue): pass timeout: 600000 on the inner task Bash call | ultsaza | The rescue Bash call gets the 10-minute maximum timeout. Reviewed at `367ed2f`. |
-| [#608](https://github.com/openai/codex-plugin-cc/pull/608) | fix(rescue): await the delegated Codex result instead of returning a placeholder | petersimmons1972 | The rescue Bash call runs in the foreground and returns Codex's real result. Reviewed at `aa70e6d`. |
+| [#325](https://github.com/openai/codex-plugin-cc/pull/325) | fix(rescue): pass timeout: 600000 on the inner task Bash call | ultsaza | The rescue Bash call gets the 10-minute maximum timeout. Reviewed at `367ed2f`. Superseded (unreleased): the rescue agent now waits in rounds that end in under 180 s. |
+| [#608](https://github.com/openai/codex-plugin-cc/pull/608) | fix(rescue): await the delegated Codex result instead of returning a placeholder | petersimmons1972 | The rescue Bash call runs in the foreground and returns Codex's real result. Reviewed at `aa70e6d`. The agent still returns the real result; it now gets it from a background job it waits on (unreleased). |
 | [#637](https://github.com/openai/codex-plugin-cc/pull/637) | Accept the max and ultra reasoning tiers | Yinkai-Dong | Accepts the `max` and `ultra` reasoning efforts. Reviewed at `938ecee`. |
 | [#581](https://github.com/openai/codex-plugin-cc/pull/581) | fix: replay buffered thread lifecycle events before turn filtering | axisrow | Thread lifecycle events are no longer dropped by the turn filter. Reviewed at `3f6c345`. |
 | [#696](https://github.com/openai/codex-plugin-cc/pull/696) | Keep the inferred-completion timer referenced | stevebooks | The inferred-completion timer stays referenced, so the companion doesn't exit with no output. Reviewed at `90b2271`. |
@@ -66,7 +66,7 @@ This file records every upstream PR we considered and what we decided.
   - `state.json`, job files and `broker.json` are written atomically, so readers never see a half-written file.
   - State kept in the old fallback location is not migrated.
 - **Guarded broker teardown.** Files named in `broker.json` are deleted only inside a `cxc-*` directory, directly under the temp directory, that carries the plugin's ownership marker.
-- **Rescue prompts go through a quoted heredoc on stdin**, with a fresh random delimiter on every call, so nothing in the task text is expanded or run by the shell. This replaces #399's `/tmp` prompt-file advice, which #289 would reject. The rescue agent strips `--background` and `--wait` rather than passing them to `task`; the outer command already backgrounds the agent (#608).
+- **Rescue prompts go through a quoted heredoc on stdin**, with a fresh random delimiter on every call, so nothing in the task text is expanded or run by the shell. This replaces #399's `/tmp` prompt-file advice, which #289 would reject. The rescue agent strips the user's `--background` and `--wait`, which belong to the outer command (#608); since the unreleased changes below it launches its own `task --background` and waits for it.
 - **The stop review gate is capped at 3 consecutive rounds by default.** Set `CODEX_REVIEW_GATE_MAX_ROUNDS`, or `0` for no cap.
 - **No default turn deadline.** #376 added a 10-minute default and a 110 s cap for foreground runs, which would cut off long background tasks. A deadline now applies only with `--turn-timeout-ms` or `CODEX_TURN_TIMEOUT_MS`, and when it fires the turn is interrupted. #376's "fail when the app-server exits" stays.
 - **Job runners are signalled only while their recorded start time matches.** `terminateProcessTree` refuses pid 0 and 1, and every `ps` call runs with `LC_ALL=C`, so process identities compare correctly under any locale.
@@ -78,6 +78,19 @@ This file records every upstream PR we considered and what we decided.
   - `status <job-id> --wait` reports `waitOutcome` and exits 0 completed, 1 failed or cancelled, 2 timed out, 3 stalled (`--stall-ms`, default 10 minutes).
   - A full job id is found in any workspace's state.
   - Test helpers clear the caller's Claude session variables and use a temporary `CLAUDE_PLUGIN_DATA`.
+- **The rescue agent waits on one background job** (unreleased). Claude Code moves a Bash call into the background after about 180 s, whatever its timeout, so the single long `task` call ended in an interim "still running" notice and a second one later.
+  - The agent launches once with `task --background --json`, then waits with `status <job-id> --wait --timeout-ms 150000 --json` on Bash calls with `timeout: 170000`.
+  - After one `stalled` it waits on with `--stall-ms 1800000`, and a second returns a fixed notice with the job id and log path.
+  - It returns `result <job-id>` verbatim. It may call `status --wait` and `result` for its own job only, and never relaunches, retries or cancels.
+- **Rescue tasks get write access by default** (unreleased), reviews and diagnosis included: Codex's read-only sandbox cannot write report files or run tests. A "review only, do not modify files" instruction stays in the prompt; `--read-only` asks for a read-only run.
+- **`task --output <file>`** (unreleased), for sessions that used `codex exec -o` instead of the companion.
+  - The final output is written when the job ends, before it is recorded as finished; a failed job writes its error and hint.
+  - The path must be absolute and outside the state folder, through symlinks too, and is checked at launch and at write time. Folders are created, and the file is written atomically, 0600.
+  - `task --cwd <dir>` is documented as the way to choose Codex's working, and writable, directory.
+- **Failure hints** (unreleased). One table, `scripts/lib/error-hints.mjs`, classifies four Codex messages that sessions misread or retried pointlessly: an account or plan problem, a shared app-server holding an old login, a policy refusal, and a thread that never connected. A failed job stores `errorHint` and `errorKind` beside its verbatim `errorMessage`, and every place a failure is shown adds the hint.
+- **No broker with an out-of-date login** (unreleased). After `codex login`, the shared broker's app-server kept the old tokens and failed every job, while `codex exec` worked.
+  - `broker.json` records `startedAt`. A broker that started before the latest change to `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`), or whose turn failed with the stale-login message, gets no new work: the next job starts a fresh broker.
+  - The old one is never signalled. Only its record goes, and it exits by itself once idle, under the same rules as any broker. A token refresh that rewrites the file also counts, at the cost of one fresh broker.
 
 ## Considered and not taken
 
