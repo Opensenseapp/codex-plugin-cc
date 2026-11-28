@@ -127,24 +127,26 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /--resume/);
   assert.match(agent, /--fresh/);
   assert.match(agent, /thin forwarding wrapper/i);
-  assert.match(agent, /always run that Bash call in the foreground/i);
+  assert.match(agent, /Run every Bash call in the foreground/i);
   assert.doesNotMatch(agent, /prefer background execution/i);
-  assert.match(runtimeSkill, /always run that Bash call in the foreground/i);
-  assert.match(agent, /Use exactly one `Bash` call/i);
-  assert.match(agent, /Pass `timeout: 600000` \(the 10-minute Bash maximum\) on that call/i);
-  assert.match(agent, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
-  assert.match(agent, /Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
+  assert.match(runtimeSkill, /Run every Bash call in the foreground/i);
+  // The forwarder launches once in the background and waits in rounds that each end
+  // before Claude Code moves the Bash call into the background (about 180 s).
+  assert.match(agent, /Launch exactly once/i);
+  assert.match(agent, /on a Bash call with `timeout: 170000`, so that every call ends in under 180 s/i);
+  assert.match(agent, /Do not inspect the repository, read files, grep, read the job log, summarize output, or do any work of your own beyond the procedure above/i);
+  assert.match(agent, /Never call `setup`, `review`, `adversarial-review` or `cancel`/i);
   assert.match(agent, /Leave `--effort` unset unless the user explicitly requests a specific reasoning effort/i);
   assert.match(agent, /Leave model unset by default/i);
   assert.match(agent, /If the user asks for `spark`, map that to `--model gpt-5\.3-codex-spark`/i);
   assert.match(agent, /If the user asks for a concrete model name such as `gpt-5\.4-mini`, pass it through with `--model`/i);
-  assert.match(agent, /Return the stdout of the `codex-companion` command exactly as-is/i);
-  assert.match(agent, /If the Bash call fails or Codex cannot be invoked, return nothing/i);
+  assert.match(agent, /Return the stdout of the `codex-companion` `result` command exactly as-is/i);
+  assert.match(agent, /If the launch fails or Codex cannot be invoked, return nothing/i);
   assert.match(agent, /gpt-5-4-prompting/);
   assert.match(agent, /only to tighten the user's request into a better Codex prompt/i);
   assert.match(agent, /Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work/i);
-  assert.match(runtimeSkill, /only job is to invoke `task` once and return that stdout unchanged/i);
-  assert.match(runtimeSkill, /Do not call `setup`, `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
+  assert.match(runtimeSkill, /only job is to launch `task` once, wait for that job, and return the `result` stdout unchanged/i);
+  assert.match(runtimeSkill, /Never call `setup`, `review`, `adversarial-review` or `cancel`/i);
   assert.match(runtimeSkill, /use the `gpt-5-4-prompting` skill to rewrite the user's request into a tighter Codex prompt/i);
   assert.match(runtimeSkill, /That prompt drafting is the only Claude-side work allowed/i);
   assert.match(runtimeSkill, /Leave `--effort` unset unless the user explicitly requests a specific effort/i);
@@ -152,10 +154,10 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /Map `spark` to `--model gpt-5\.3-codex-spark`/i);
   assert.match(runtimeSkill, /If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only/i);
   assert.match(runtimeSkill, /Strip it before calling `task`/i);
-  assert.match(runtimeSkill, /Pass `timeout: 600000` \(the 10-minute Bash maximum\) on the `Bash` call that invokes `task`/i);
+  assert.match(runtimeSkill, /Launch with `timeout: 120000`; wait with `timeout: 170000`/i);
   assert.match(runtimeSkill, /`--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`/i);
-  assert.match(runtimeSkill, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
-  assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return nothing/i);
+  assert.match(runtimeSkill, /Do not inspect the repository, read files, grep, read the job log, summarize output, or do any work of your own/i);
+  assert.match(runtimeSkill, /If the launch fails or Codex cannot be invoked, return nothing/i);
   assert.match(readme, /`codex:codex-rescue` subagent/i);
   assert.match(readme, /if you do not pass `--model` or `--effort`, Codex chooses its own defaults/i);
   assert.match(readme, /--model gpt-5\.4-mini --effort medium/i);
@@ -197,7 +199,7 @@ test("internal docs use task terminology for rescue runs", () => {
 
   // Prompts go in through a quoted heredoc on stdin: nothing in it is expanded by the
   // shell, and no temp file is needed (--prompt-file only accepts paths in the cwd).
-  assert.match(runtimeSkill, /codex-companion\.mjs" task \[OPTIONS\] <<'CODEX_TASK_PROMPT_<random>'/);
+  assert.match(runtimeSkill, /codex-companion\.mjs" task --background --json \[OPTIONS\] <<'CODEX_TASK_PROMPT_<random>'/);
   assert.doesNotMatch(runtimeSkill, /\/tmp\/codex-prompt|printf/);
   assert.match(runtimeSkill, /Use `task` for every rescue request/i);
   assert.match(runtimeSkill, /task --resume-last/i);
@@ -233,8 +235,11 @@ test("setup command can offer Codex install and still points users to codex logi
 test("rescue agent strips routing flags instead of passing --background to task", () => {
   const agent = read("agents/codex-rescue.md");
 
-  // The outer /codex:rescue --background backgrounds the whole subagent; passing
-  // --background on to task would return a job-id placeholder instead of the result.
-  assert.match(agent, /Strip `--background` and `--wait` from the task text and do not pass them to `task`/);
+  // The outer /codex:rescue --background backgrounds the whole subagent. The user's
+  // --background and --wait are stripped and never change the procedure: the agent
+  // always launches with its own task --background, then waits for that job and
+  // returns its result, never a job-id placeholder.
+  assert.match(agent, /Strip `--background` and `--wait` from the task text and do not treat them as part of it/);
+  assert.match(agent, /always launches with `task --background` and then waits for the job/);
   assert.doesNotMatch(agent, /MUST pass that flag through to the `task` subcommand/);
 });

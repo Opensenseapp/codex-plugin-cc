@@ -153,7 +153,7 @@ Use it when you want Codex to:
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 
-It supports `--background`, `--wait`, `--resume`, and `--fresh`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, `--read-only`, `--cwd <dir>` and `--output <file>`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
 Examples:
 
@@ -177,6 +177,9 @@ Ask Codex to redesign the database connection to be more resilient.
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
 - if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
 - follow-up rescue requests can continue the latest Codex task in the repo
+- every rescue task runs with write access, reviews and diagnosis included, because Codex's read-only sandbox cannot write report files or run tests. A review request keeps its "do not modify files" instruction in the prompt. Pass `--read-only` for a read-only run.
+- `--cwd <dir>` picks the directory Codex works, and can write, in; `--output <file>` saves the final output to that absolute path, failed runs included
+- the subagent starts one background Codex job and waits for it in rounds of under 3 minutes, because Claude Code moves a longer Bash call into the background; a failure that has a known cause shows a `Hint:` line beside the error
 
 ### `/codex:transfer`
 
