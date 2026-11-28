@@ -119,14 +119,21 @@ function printUsage() {
       "",
       "Jobs belong to the workspace (git checkout or worktree) they were started in; --cwd <dir> picks",
       "another workspace than the current directory's. status, result and cancel given a full job id",
-      "(such as task-mwzfxc11-a1b2c3) also find it in any other workspace, and say so on stderr.",
+      "(such as task-mwzfxc11-a1b2c3) also find it in any other workspace, and say so on stderr. When",
+      "more than one other workspace has that id, they list them and ask for --cwd instead of choosing.",
       "",
       "status <job-id> --wait waits for one job to finish; use it instead of a polling loop. It checks",
-      "every --poll-interval-ms (default 2000) and gives up after --timeout-ms (default 240000). A job",
-      "whose worker has died counts as failed at once. It stops early, without changing the job, when",
-      "the job's log has not grown for --stall-ms (default 600000; 0 turns this off). With --json the",
-      "snapshot carries waitOutcome: completed, failed, cancelled, timeout or stalled.",
-      "Exit codes: 0 completed; 1 failed, cancelled or an error; 2 timed out, still running; 3 stalled."
+      "every --poll-interval-ms (default 2000, at least 100) and gives up after --timeout-ms (default",
+      "240000), which bounds the whole wait, lock waits and process checks included. --timeout-ms 0",
+      "checks once without waiting. A job whose worker has died counts as failed at once. It stops",
+      "early, without changing the job, when the job's log has not grown for --stall-ms (default",
+      "600000; 0 turns this off). With --json the snapshot carries waitOutcome (completed, failed,",
+      "cancelled, timeout or stalled) and waitedMs.",
+      "Exit codes: 0 completed; 1 failed, cancelled or an error; 2 timed out, still running; 3 stalled.",
+      "",
+      "cancel records the job as cancelled first, then interrupts its Codex turn on the app-server that",
+      "runs it and stops its runner. It exits 0 once the cancel is recorded, even if the job finishes",
+      "meanwhile, and 1 when the job had already finished or cannot be found."
     ].join("\n")
   );
 }
@@ -431,7 +438,9 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
 
 // A full job id that is not in this workspace is looked up in the other workspaces'
 // state, and the command then runs against the workspace it belongs to. Without a job
-// id, or with a partial one, only the current workspace is used, as before.
+// id, or with a partial one, only the current workspace is used, as before. The current
+// (or --cwd) workspace wins when it has the id, by its index entry or its job file; an
+// id found in several other workspaces is refused rather than one picked.
 function resolveJobWorkspace(cwd, reference) {
   if (!isFullJobId(reference)) {
     return cwd;

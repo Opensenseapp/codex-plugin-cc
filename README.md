@@ -217,7 +217,9 @@ Use it to:
 
 Jobs are kept per repository checkout or worktree. Given a full job id, `/codex:status`, `/codex:result` and `/codex:cancel` also find a job started in another checkout or worktree.
 
-`--wait` ends as soon as the job finishes, including a job whose worker has died, which is reported as failed. It gives up after `--timeout-ms` (default 4 minutes) and stops early, without touching the job, when the job's log has not grown for `--stall-ms` (default 10 minutes; `0` turns this off). The exit code says how it ended: 0 completed, 1 failed or cancelled, 2 timed out with the job still running, 3 stalled. With `--json` the same outcome is in `waitOutcome`.
+`--wait` ends as soon as the job finishes, including a job whose worker has died, which is reported as failed. It gives up after `--timeout-ms` (default 4 minutes; `0` checks once without waiting), a bound that covers its lock waits and process checks too. It stops early, without touching the job, when the job's log has not grown for `--stall-ms` (default 10 minutes; `0` turns this off). The exit code says how it ended: 0 completed, 1 failed or cancelled, 2 timed out with the job still running, 3 stalled. With `--json` the same outcome is in `waitOutcome`.
+
+A full job id recorded in more than one other workspace is refused with the list of workspaces; pass `--cwd` to choose one.
 
 ### `/codex:result`
 
@@ -233,7 +235,7 @@ Examples:
 
 ### `/codex:cancel`
 
-Cancels an active background Codex job.
+Cancels an active background Codex job. The job is recorded as cancelled first, then its turn is interrupted on the app-server that runs it and its runner is stopped. It exits 0 once the cancel is recorded, and 1 when the job had already finished.
 
 Examples:
 

@@ -4,12 +4,29 @@
 
 Job tracking and rescue fixes, from a week of real use (188 jobs).
 
-- **No launch race.** A background job's record, with its request, is written before its worker starts. The worker waits up to 5 seconds for it, does not run a job cancelled before it started, and records any failure to start as failed in the job file, `state.json` and the log. The launcher adds the worker's pid only while the job is still queued without one.
-- **No lost updates.** `state.json` updates are serialized by a lock file beside it. A lock whose holder is gone, or whose pid now names another process, is recovered; a live holder is waited for, for at most 10 seconds. A job file and its `state.json` entry change together under that lock, so a progress update or a finishing runner never undoes a cancel.
+- **No launch race.** A background job's record, with its request, is written before its worker starts. The worker waits up to 5 seconds for it. It does not run a job that is already finished in either its job file or its `state.json` entry (cancelled before it started, say). It records any failure to start as failed in the job file, `state.json` and the log. The launcher adds the worker's pid only while the job is still queued without one.
+- **No lost updates.** `state.json` updates are serialized by a lock file beside it, `state.lock`. A job file and its `state.json` entry change together under that lock, so a progress update or a finishing runner never undoes a cancel.
+  - The lock is taken from its holder only when the holder is positively gone: its pid does not exist, or it now names a process started at another time. A live holder, or one that cannot be checked (`ps` failing or denied, an unreadable record), is waited for, however old the lock is.
+  - A stale lock is broken only under a short-lived guard, `state.lock.breaking`, and only while the lock is still the same file, by inode and content. A guard left by a dead process is broken in turn under `state.lock.breaking.breaking`, which is never broken automatically.
+  - Waits are bounded (10 seconds by default). The error names the lock or guard file in the way, and says to remove it only if no companion process is running.
+  - The lock records when it was acquired. A write deletes the files only of jobs it read and then dropped, never of a job added since it read the state.
 - **The job file wins.** status, result, cancel and `status --wait` take a job's lifecycle from its `jobs/<id>.json` when that is further along than its `state.json` entry, and repair the entry. A finished job is never shown as running again.
-- **Dead workers.** A queued job whose worker is gone, or that no worker took within 60 seconds (`CODEX_COMPANION_QUEUED_GRACE_MS`), fails with "Background worker never started". A running job whose pid is gone or reused, foreground runs included, fails with "Worker exited without finishing". Live processes are never touched.
-- **A real waiter.** `status <job-id> --wait` ends as soon as the job finishes, stops with `stalled` (leaving the job alone) when its log has not grown for `--stall-ms` (default 10 minutes), and reports `waitOutcome` in `--json`. Exit codes: 0 completed, 1 failed or cancelled, 2 timed out, 3 stalled. A timeout used to exit 0. `--help`, the status and result commands, the README and the runtime skill document it, and `--cwd`.
+- **Dead workers.** A job is marked failed only on positive evidence. A running job, foreground runs included, fails with "Worker exited without finishing" when its recorded pid is gone or reused.
+  - A queued job records the process that launched it. While no worker is on record, that launcher's life is the job's launch lease: the job fails with "Background worker never started" only once the launcher, or the worker it recorded, is positively gone.
+  - A slow worker is never failed by age while its launcher or worker is alive or cannot be checked. A `kill(pid, 0)` error other than `ESRCH` counts as "cannot be checked". The 60-second `CODEX_COMPANION_QUEUED_GRACE_MS` applies only to a queued record that names no process at all.
+  - Every `ps` call is bounded, 2 seconds for one process.
+- **A real waiter.** `status <job-id> --wait` ends as soon as the job finishes. It stops with `stalled` (leaving the job alone) when its log has not grown for `--stall-ms` (default 10 minutes), and reports `waitOutcome` and `waitedMs` in `--json`.
+  - Exit codes: 0 completed, 1 failed or cancelled, 2 timed out, 3 stalled. A timeout used to exit 0.
+  - `--timeout-ms` bounds the whole wait, lock waits and process checks included, and checks only the job asked for. A repair it cannot fit in the budget is skipped. `--timeout-ms 0` checks once and returns.
+  - `--help`, the status and result commands, the README and the runtime skill document it, and `--cwd`.
+- **Cancel is recorded before anything is stopped.** cancel writes the job as cancelled under the state lock, then interrupts its turn and stops its runner, so a status read that sees the runner die finds it cancelled, not failed.
+  - It exits 0 once the cancel is recorded, even if the job finishes meanwhile, and 1 when the job had already finished or cannot be found.
+  - Each job records the app-server its turn runs on (`appServer`: a broker's endpoint, pid and start time, or its own app-server). cancel and SessionEnd interrupt the turn through that broker while it is still that process. A newer broker, recorded after a login change, does not know the turn.
 - **Jobs from other checkouts.** status, result and cancel given a full job id also find it in another workspace's state, and otherwise say "No job <id> in any Codex workspace".
+  - An id in more than one other workspace is refused with the list of workspaces and a request for `--cwd`.
+  - A job known only by its job file is found and selected.
+  - Symlinked state directories and job folders are never followed, and a workspace whose state or jobs folder is a symlink is refused.
+  - Ids read back from state are checked before a path is built from them, and a recorded log outside the jobs folder is never deleted.
 - **Tests.** They no longer inherit the caller's Claude session variables or plugin data folder, so `npm test` passes inside a Claude Code session and leaves the live plugin's state alone.
 - **The rescue forwarder waits in short rounds.** Claude Code moves a Bash call into the background after about 180 s, whatever its timeout, so one long foreground `task` call produced an interim "still running" notice and then a second one (about 30 times last week).
   - The agent launches once with `task --background --json` and reads `jobId`.
@@ -36,7 +53,7 @@ Job tracking and rescue fixes, from a week of real use (188 jobs).
 - **Changed files:**
   - `scripts/codex-companion.mjs` and `scripts/session-lifecycle-hook.mjs`;
   - `scripts/lib/` `app-server.mjs`, `app-server-protocol.d.ts`, `broker-lifecycle.mjs`, `codex.mjs`, `codex-home.mjs` (new), `error-hints.mjs` (new), `job-control.mjs`, `output-file.mjs` (new), `process.mjs`, `render.mjs`, `state.mjs` and `tracked-jobs.mjs`;
-  - `agents/codex-rescue.md`, `commands/rescue.md`, `commands/status.md`, `commands/result.md` and `skills/codex-cli-runtime/SKILL.md`.
+  - `agents/codex-rescue.md`, `commands/cancel.md`, `commands/rescue.md`, `commands/status.md`, `commands/result.md` and `skills/codex-cli-runtime/SKILL.md`.
 
 ## 1.1.0 (Opensense fork)
 
