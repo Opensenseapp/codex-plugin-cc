@@ -15,12 +15,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LIB = path.join(ROOT, "plugins", "codex", "scripts", "lib");
 const STATE = JSON.stringify(path.join(LIB, "state.mjs"));
 const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
+const PRELOAD = path.join(ROOT, "tests", "race-preload.mjs");
 const sleepers = new Set();
 
 test.after(() => {
@@ -143,27 +144,6 @@ function fakeCodexEnv(behavior = "review-ok", extraPathDirs = []) {
     env.PATH = `${extraPathDirs.join(":")}:${env.PATH}`;
   }
   return { env, binDir };
-}
-
-// A ps that, when asked about another process (as the launching companion asks about
-// the worker it just spawned), waits until a job file in holdDir says "completed", for
-// at most holdSeconds. The launcher's follow-up write then lands after the worker is done.
-function installHoldingPs(holdDir, holdSeconds = 8) {
-  const dir = makeTempDir();
-  writeExecutable(
-    path.join(dir, "ps"),
-    `#!/bin/sh
-if [ "$1" = "-p" ] && [ "$2" != "$PPID" ]; then
-  i=0
-  while [ $i -lt ${holdSeconds * 20} ] && ! grep -qs '"status": "completed"' "${holdDir}"/*.json; do
-    sleep 0.05
-    i=$((i + 1))
-  done
-fi
-exec /bin/ps "$@"
-`
-  );
-  return dir;
 }
 
 async function deadPid() {
@@ -384,11 +364,25 @@ test("a finished job file wins over a stale running entry in state.json, and the
 test("a background worker never starts before its job file exists, and the launcher's late pid write does not undo its result", () => {
   const repo = makeRepo();
   const jobsDir = path.join(stateDirOf(repo), "jobs");
-  const { env } = fakeCodexEnv("review-ok", [installHoldingPs(jobsDir)]);
+  const control = makeTempDir();
+  const events = path.join(control, "events.log");
+  fs.writeFileSync(events, "");
+  const { env } = fakeCodexEnv("review-ok");
+  // The launcher reports, at the moment it spawns the worker, whether the job file is
+  // there, and is then held until the job file says completed: its pid write lands
+  // after the worker's result.
+  const raceEnv = {
+    ...env,
+    NODE_OPTIONS: `--import=${PRELOAD}`,
+    RACE_PRELOAD: JSON.stringify({ events, barriers: control, jobsDir, roles: { launcher: { afterSpawnWorker: "until-completed" } } })
+  };
 
-  const launched = companionJson(["task", "--background", "investigate the failing test"], { cwd: repo, env });
+  const launched = companionJson(["task", "--background", "investigate the failing test"], { cwd: repo, env: raceEnv });
   assert.equal(launched.status, 0, launched.stderr);
   const jobId = launched.payload.jobId;
+  const log = fs.readFileSync(events, "utf8");
+  assert.match(log, new RegExp(`launcher spawn-worker ${jobId} job-file-exists=true`), `the worker was spawned before its job file existed: ${log}`);
+  assert.match(log, /launcher saw-completed/);
 
   // The launcher has exited, after its late pid write. The job must be finished, not
   // stuck in "queued" with a worker that found no job file.

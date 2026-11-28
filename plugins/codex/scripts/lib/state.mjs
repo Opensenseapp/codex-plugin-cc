@@ -427,16 +427,17 @@ export function listJobs(cwd) {
 /**
  * Check whether a process with the given pid is currently alive.
  * Cross-platform: uses `process.kill(pid, 0)` which sends signal 0
- * (no-op signal) and throws ESRCH if the process is gone. EPERM means
- * the process exists but we lack permission to signal it (still alive).
+ * (no-op signal) and throws ESRCH if the process is gone. Any other error
+ * (EPERM: it exists but cannot be signalled; anything else: it cannot be
+ * told) counts as alive, so a live process is never taken for a dead one.
  */
 export function isPidAlive(pid) {
-  if (!pid || typeof pid !== "number") return false;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err && err.code === "EPERM";
+    return err?.code !== "ESRCH";
   }
 }
 

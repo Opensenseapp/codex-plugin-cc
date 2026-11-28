@@ -463,7 +463,9 @@ export function isPidAlive(pid) {
     process.kill(pid, 0); // signal 0 only checks existence
     return true;
   } catch (error) {
-    return error?.code === "EPERM"; // exists but owned by another user
+    // Only ESRCH proves the process is gone. EPERM (owned by another user) and any
+    // other error say nothing, so the broker is taken to be alive and left alone.
+    return error?.code !== "ESRCH";
   }
 }
 
