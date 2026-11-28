@@ -272,6 +272,8 @@ if (args[0] !== "app-server") {
 }
 const bootState = loadState();
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
+// The CODEX_HOME each app-server was started with, in order.
+bootState.codexHomes = [...(bootState.codexHomes || []), process.env.CODEX_HOME ?? null];
 bootState.turnTimeoutEnv = process.env.CODEX_TURN_TIMEOUT_MS ?? null;
 saveState(bootState);
 

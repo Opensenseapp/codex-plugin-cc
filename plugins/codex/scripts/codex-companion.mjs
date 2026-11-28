@@ -22,6 +22,7 @@ import {
     runAppServerTurn
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
+import { normalizeCodexHomeEnv } from "./lib/codex-home.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { readTaskPrompt } from "./lib/task-prompt.mjs";
 import { resolveOutputFile } from "./lib/output-file.mjs";
@@ -1363,6 +1364,8 @@ async function handleCancel(argv) {
 }
 
 async function main() {
+  // Before anything reads it or starts a child: see normalizeCodexHomeEnv.
+  normalizeCodexHomeEnv();
   const [subcommand, ...argv] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
     printUsage();

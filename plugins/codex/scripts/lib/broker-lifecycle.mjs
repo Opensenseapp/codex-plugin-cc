@@ -263,20 +263,51 @@ function brokerStartedAtMs(session) {
   return Number.isFinite(pidStartedAt) ? pidStartedAt : null;
 }
 
+// Codex's auth file as it is now: its path, modification time, size and inode, or null
+// when there is none (a keyring login, say). A broker records this when it starts.
+export function readAuthFingerprint(env = process.env) {
+  const authFile = resolveCodexAuthFile(env);
+  try {
+    const stat = fs.statSync(authFile);
+    return { path: authFile, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+  } catch {
+    return null;
+  }
+}
+
+function sameAuthFingerprint(left, right) {
+  if (!left || !right) {
+    return !left && !right;
+  }
+  return left.path === right.path && left.mtimeMs === right.mtimeMs && left.size === right.size && left.ino === right.ino;
+}
+
 // Why a recorded broker must not take new work because of its login, or null. Its
 // app-server read Codex's login when it started and keeps those tokens; once
 // `codex login` has run again (or another account signed in), refreshing them fails
-// with "Your access token could not be refreshed ...". So a broker that started before
-// the latest change to Codex's auth file is out of date, as is one whose turn already
-// failed that way (markBrokerSessionStale). A token refresh that rewrites the file
-// also counts; the cost is one fresh broker. Without the file (a keyring login) or a
-// start time, nothing can be told and the broker stays usable.
+// with "Your access token could not be refreshed ...". So a broker is out of date once
+// Codex's auth file is no longer the file it started with (by path, modification time,
+// size and inode), and so is one whose turn already failed that way
+// (markBrokerSessionStale). The comparison is with that snapshot, never with the clock,
+// so a modification time in the future does not make every new broker stale. A token
+// refresh that rewrites the file also counts; the cost is one fresh broker. A record
+// from before the snapshot was kept falls back to comparing the file's modification
+// time with the broker's start time; without the file or a start time, nothing can be
+// told and the broker stays usable.
 export function brokerStaleReason(session, env = process.env) {
   if (!session) {
     return null;
   }
   if (session.staleReason) {
     return String(session.staleReason);
+  }
+  if (Object.hasOwn(session, "authFingerprint")) {
+    const current = readAuthFingerprint(env);
+    if (sameAuthFingerprint(session.authFingerprint, current)) {
+      return null;
+    }
+    const authFile = current?.path ?? session.authFingerprint?.path ?? resolveCodexAuthFile(env);
+    return `Codex's login (${authFile}) changed after the shared app-server started.`;
   }
   const startedAtMs = brokerStartedAtMs(session);
   if (startedAtMs == null) {
@@ -347,8 +378,9 @@ async function ensureBrokerSessionLocked(cwd, options = {}) {
     fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
 
   // Taken before the spawn: a login written after this moment is newer than whatever
-  // the broker's app-server reads.
+  // the broker's app-server reads, and so differs from this snapshot.
   const startedAt = new Date().toISOString();
+  const authFingerprint = readAuthFingerprint(options.env ?? process.env);
   const child = spawnBrokerProcess({
     scriptPath,
     cwd,
@@ -378,7 +410,8 @@ async function ensureBrokerSessionLocked(cwd, options = {}) {
     sessionDir,
     pid: child.pid ?? null,
     pidStartedAt: child.pid ? readProcessStartTime(child.pid) : null,
-    startedAt
+    startedAt,
+    authFingerprint
   };
   saveBrokerSession(cwd, session);
   return staleReason ? { ...session, replacedStaleBroker: staleReason } : session;

@@ -276,3 +276,61 @@ test("a turn with the stale-login message among its errors marks its broker stal
   assert.equal(JSON.parse(failed.stdout).errorKind, "account-plan", "the terminal error decides the hint");
   assert.ok(readBrokerRecord(repo, env)?.staleReason, "the broker record should still be marked stale");
 });
+
+// The same review found that a relative CODEX_HOME was read against the companion's
+// directory for the login check, while the broker and its app-server, started in the
+// task's --cwd, read it against that.
+test("a relative CODEX_HOME is made absolute once, and the broker's app-server gets that same path", () => {
+  const { env, binDir } = fixture();
+  const here = makeRepo();
+  const there = makeRepo();
+  env.CODEX_HOME = ".codex-relative";
+  const expected = path.join(fs.realpathSync(here), ".codex-relative");
+  fs.mkdirSync(expected, { recursive: true });
+  fs.writeFileSync(path.join(expected, "auth.json"), JSON.stringify({ tokens: { refresh_token: "current" } }));
+
+  const result = companion(["task", "--cwd", there, "say hello"], { cwd: here, env });
+  assert.equal(result.status, 0, result.stderr);
+  readBrokerRecord(there, { ...env, CODEX_HOME: expected });
+  const { codexHomes } = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.ok(codexHomes.length > 0, "an app-server should have started");
+  for (const home of codexHomes) {
+    assert.ok(path.isAbsolute(home ?? ""), `the app-server got a relative CODEX_HOME: ${home}`);
+    assert.equal(fs.realpathSync(home), expected);
+  }
+});
+
+// The same review found that an auth file with a modification time in the future made
+// every broker look older than the login, so each job replaced the broker before it.
+test("an auth file with a future modification time does not make a fresh broker stale", () => {
+  const { env, authFile } = fixture();
+  fs.writeFileSync(authFile, JSON.stringify({ tokens: { refresh_token: "current" } }));
+  const future = new Date(Date.now() + 3600 * 1000);
+  fs.utimesSync(authFile, future, future);
+  const repo = makeRepo();
+
+  runTask(repo, env);
+  const first = readBrokerRecord(repo, env);
+  runTask(repo, env, "say hello again");
+  assert.equal(readBrokerRecord(repo, env)?.pid, first.pid, "the same broker should be reused");
+  // What it is compared with: the auth file as it was when the broker started.
+  assert.equal(first.authFingerprint?.path, authFile);
+  assert.equal(first.authFingerprint.mtimeMs, fs.statSync(authFile).mtimeMs);
+});
+
+test("an auth file rewritten with the same size and time still counts as a new login", () => {
+  const { env, authFile } = fixture();
+  fs.writeFileSync(authFile, JSON.stringify({ tokens: { refresh_token: "aaaa" } }));
+  const repo = makeRepo();
+
+  runTask(repo, env);
+  const first = readBrokerRecord(repo, env);
+  const { mtime } = fs.statSync(authFile);
+  // `codex login` writes a new file and renames it into place: a new inode.
+  const replacement = `${authFile}.new`;
+  fs.writeFileSync(replacement, JSON.stringify({ tokens: { refresh_token: "bbbb" } }));
+  fs.utimesSync(replacement, mtime, mtime);
+  fs.renameSync(replacement, authFile);
+  runTask(repo, env, "say hello again");
+  assert.notEqual(readBrokerRecord(repo, env)?.pid, first.pid, "a fresh broker should serve the job");
+});
