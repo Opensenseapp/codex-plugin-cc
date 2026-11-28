@@ -1,16 +1,22 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import process from "node:process";
 
 import { writeFileAtomic } from "./fs.mjs";
+import { isRecordedProcessGone, readProcessStartTime } from "./process.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
+const LOCK_FILE_NAME = "state.lock";
 const MAX_JOBS = 50;
+const DEFAULT_LOCK_TIMEOUT_MS = 10000;
+const LOCK_POLL_MS = 10;
+const LOCK_HOLDER_CHECK_MS = 200;
 
 function nowIso() {
   return new Date().toISOString();
@@ -119,7 +125,7 @@ function removeFileIfExists(filePath) {
   }
 }
 
-export function saveState(cwd, state) {
+function writeState(cwd, state) {
   const previousJobs = loadState(cwd).jobs;
   ensureStateDir(cwd);
   const nextJobs = pruneJobs(state.jobs ?? []);
@@ -145,10 +151,180 @@ export function saveState(cwd, state) {
   return nextState;
 }
 
+export function saveState(cwd, state) {
+  return withStateLock(cwd, () => writeState(cwd, state));
+}
+
+// Every worker updates the one state.json of its workspace. An atomic rename keeps
+// readers from seeing a torn file, but two unserialized read-modify-writes still lose
+// one update: a worker's "completed" entry was put back to "running" by another
+// worker's progress update. Writers therefore hold the workspace's state lock.
 export function updateState(cwd, mutate) {
-  const state = loadState(cwd);
-  mutate(state);
-  return saveState(cwd, state);
+  return withStateLock(cwd, () => {
+    const state = loadState(cwd);
+    mutate(state);
+    return writeState(cwd, state);
+  });
+}
+
+export function resolveStateLockFile(cwd) {
+  return path.join(resolveStateDir(cwd), LOCK_FILE_NAME);
+}
+
+const heldLocks = new Map();
+let ownStartTime;
+
+function ownProcessStartTime() {
+  if (ownStartTime === undefined) {
+    ownStartTime = readProcessStartTime(process.pid);
+  }
+  return ownStartTime;
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// The lock file is created complete or not at all: write the holder record to a
+// private temporary file, then hard-link it into place, which fails if the lock exists.
+function tryCreateLock(lockFile, content) {
+  const tmpFile = `${lockFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpFile, content, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.linkSync(tmpFile, lockFile);
+    return true;
+  } catch (error) {
+    if (error?.code === "EEXIST") {
+      return false;
+    }
+    throw error;
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+}
+
+function readLock(lockFile) {
+  let fd;
+  try {
+    fd = fs.openSync(lockFile, "r");
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+  try {
+    const raw = fs.readFileSync(fd, "utf8");
+    let holder = null;
+    try {
+      holder = JSON.parse(raw);
+    } catch {
+      holder = null;
+    }
+    return { raw, holder, mtimeMs: fs.fstatSync(fd).mtimeMs };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// A lock is stale once its holder is gone or its pid now names another process. A
+// record that cannot be read is treated as stale only after a full lock timeout.
+function isLockStale(observed, timeoutMs) {
+  const holder = observed.holder;
+  if (!holder || !Number.isInteger(holder.pid)) {
+    return Date.now() - observed.mtimeMs > timeoutMs;
+  }
+  return isRecordedProcessGone(holder.pid, holder.pidStartedAt ?? null);
+}
+
+// Move the stale lock aside before deleting it, and put it back if what was moved is
+// not the lock that was judged stale (another process took the lock in between).
+function breakStaleLock(lockFile, observedRaw) {
+  const aside = `${lockFile}.${process.pid}.${randomBytes(4).toString("hex")}.stale`;
+  try {
+    fs.renameSync(lockFile, aside);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  try {
+    if (fs.readFileSync(aside, "utf8") !== observedRaw) {
+      try {
+        fs.linkSync(aside, lockFile);
+      } catch {
+        // Someone else holds the lock now; theirs stands.
+      }
+    }
+  } finally {
+    fs.rmSync(aside, { force: true });
+  }
+}
+
+function releaseLock(lockFile, content) {
+  try {
+    if (fs.readFileSync(lockFile, "utf8") === content) {
+      fs.unlinkSync(lockFile);
+    }
+  } catch {
+    // Already gone, or unreadable: the next writer recovers it once this process exits.
+  }
+}
+
+// Run fn while holding this workspace's state lock. The lock is re-entrant within a
+// process, so a locked section may call updateState or upsertJob.
+export function withStateLock(cwd, fn, options = {}) {
+  ensureStateDir(cwd);
+  const lockFile = resolveStateLockFile(cwd);
+  const depth = heldLocks.get(lockFile) ?? 0;
+  if (depth > 0) {
+    heldLocks.set(lockFile, depth + 1);
+    try {
+      return fn();
+    } finally {
+      heldLocks.set(lockFile, depth);
+    }
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+  const content = JSON.stringify({
+    pid: process.pid,
+    pidStartedAt: ownProcessStartTime(),
+    token: randomBytes(8).toString("hex"),
+    acquiredAt: nowIso()
+  });
+  const deadline = Date.now() + timeoutMs;
+  // Critical sections take milliseconds, so the holder's identity (a ps call) is
+  // checked only once a wait has lasted a while.
+  let nextHolderCheck = Date.now() + LOCK_HOLDER_CHECK_MS;
+  while (!tryCreateLock(lockFile, content)) {
+    const observed = readLock(lockFile);
+    if (observed && Date.now() >= nextHolderCheck) {
+      nextHolderCheck = Date.now() + LOCK_HOLDER_CHECK_MS;
+      if (isLockStale(observed, timeoutMs)) {
+        breakStaleLock(lockFile, observed.raw);
+        continue;
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${timeoutMs} ms waiting for the codex-companion state lock ${lockFile}` +
+          (observed?.holder?.pid ? ` (held by pid ${observed.holder.pid}).` : ".")
+      );
+    }
+    if (observed) {
+      sleepSync(LOCK_POLL_MS + Math.floor(Math.random() * LOCK_POLL_MS));
+    }
+  }
+
+  heldLocks.set(lockFile, 1);
+  try {
+    return fn();
+  } finally {
+    heldLocks.delete(lockFile);
+    releaseLock(lockFile, content);
+  }
 }
 
 export function generateJobId(prefix = "job") {

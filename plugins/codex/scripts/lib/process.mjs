@@ -76,6 +76,29 @@ export function isSameProcess(pid, startedAt, options = {}) {
   return Boolean(startedAt) && readProcessStartTime(pid, options) === startedAt;
 }
 
+// True once pid no longer names the process recorded with startedAt: the pid is gone,
+// or it now belongs to a process started at another time. Without a recorded or
+// readable start time (Windows, or ps failing) only the pid is checked, so a live
+// process is never declared gone on a guess.
+export function isRecordedProcessGone(pid, startedAt, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 1) {
+    return true;
+  }
+  const killImpl = options.killImpl ?? process.kill.bind(process);
+  try {
+    killImpl(pid, 0);
+  } catch (error) {
+    if (error?.code !== "EPERM") {
+      return true;
+    }
+  }
+  if (!startedAt) {
+    return false;
+  }
+  const current = readProcessStartTime(pid, options);
+  return current != null && current !== startedAt;
+}
+
 function normalizeProcessStartTime(value) {
   return value.trim().split(/\s+/).slice(0, 5).join(" ");
 }

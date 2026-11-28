@@ -7,7 +7,7 @@ import { isSameProcess, terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import { loadBrokerSession, reapBrokerSessions, waitForBrokerEndpoint } from "./lib/broker-lifecycle.mjs";
 import { interruptAppServerTurn } from "./lib/codex.mjs";
-import { loadState, readJobFile, resolveJobFile, resolveStateFile, saveState } from "./lib/state.mjs";
+import { loadState, readJobFile, resolveJobFile, resolveStateFile, updateState } from "./lib/state.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -198,13 +198,11 @@ async function cleanupSessionJobs(cwd, sessionId) {
     }
   }
 
-  // Re-load before saving: the awaited interrupts above can take a while, and
-  // saving the stale snapshot from the top of this function would clobber any
-  // state written by a concurrent session in the meantime.
-  const currentState = loadState(workspaceRoot);
-  saveState(workspaceRoot, {
-    ...currentState,
-    jobs: currentState.jobs.filter((job) => job.sessionId !== sessionId)
+  // Re-load before saving, under the state lock: the awaited interrupts above can
+  // take a while, and saving the stale snapshot from the top of this function would
+  // clobber any state written by a concurrent session in the meantime.
+  updateState(workspaceRoot, (state) => {
+    state.jobs = state.jobs.filter((job) => job.sessionId !== sessionId);
   });
 }
 
