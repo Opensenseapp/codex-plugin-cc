@@ -179,9 +179,10 @@ export class JobAlreadyFinishedError extends Error {
 }
 
 // The error fields a failed job records: its error text, verbatim, and the hint for a
-// known Codex failure (see error-hints.mjs).
+// known Codex failure (see error-hints.mjs). The terminal error decides the hint; the
+// other texts (earlier error notifications, stderr) only when it matches nothing.
 export function describeJobFailure(errorMessage, texts = [errorMessage]) {
-  const classified = classifyCodexError(texts);
+  const classified = classifyCodexError([errorMessage]) ?? classifyCodexError(texts);
   return {
     errorMessage: errorMessage ?? null,
     ...(classified ? { errorHint: classified.hint, errorKind: classified.kind } : {})
@@ -275,9 +276,11 @@ export async function runTrackedJob(job, runner, options = {}) {
       completionStatus === "failed"
         ? describeJobFailure(runnerExecution.errorMessage ?? null, runnerExecution.errorTexts ?? [runnerExecution.errorMessage])
         : {};
-    const execution = failure.errorHint
-      ? { ...runnerExecution, ...failure, payload: { ...runnerExecution.payload, errorHint: failure.errorHint, errorKind: failure.errorKind } }
-      : { ...runnerExecution, ...failure };
+    // A failed run's JSON carries its error text beside the hint fields.
+    const execution =
+      completionStatus === "failed"
+        ? { ...runnerExecution, ...failure, payload: { ...runnerExecution.payload, ...failure } }
+        : { ...runnerExecution };
     delete execution.errorTexts;
     const completedAt = nowIso();
     const phase = completionStatus === "completed" ? "done" : "failed";

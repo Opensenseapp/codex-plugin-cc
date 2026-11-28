@@ -113,7 +113,8 @@ test("task --output saves a foreground job's final output, creating folders, wri
 });
 
 test("a failed job's output file holds the error, verbatim, and its hint", () => {
-  const { env } = fixture("turn-error", { FAKE_CODEX_ERRORS: JSON.stringify([POLICY]) });
+  // The turn fails with an error that no earlier notification carried: the file holds that one.
+  const { env } = fixture("turn-error", { FAKE_CODEX_ERRORS: JSON.stringify(["Reconnecting... 1/5"]), FAKE_CODEX_FINAL_ERROR: POLICY });
   const repo = makeRepo();
   const output = path.join(shortTempDir("cxo-out-"), "report.md");
 
@@ -408,7 +409,7 @@ test("a background job's output file is in place at the instant it is published 
 });
 
 test("a foreground job that fails has its error in --output at the instant it is published as failed", () => {
-  const { env } = fixture("turn-error", { FAKE_CODEX_ERRORS: JSON.stringify([POLICY]) });
+  const { env } = fixture("turn-error", { FAKE_CODEX_ERRORS: JSON.stringify(["Reconnecting... 1/5"]), FAKE_CODEX_FINAL_ERROR: POLICY });
   const repo = makeRepo();
   const output = path.join(shortTempDir("cxo-out-"), "report.md");
   const watch = outputWatch(output);

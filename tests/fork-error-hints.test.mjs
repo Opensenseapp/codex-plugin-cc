@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, run } from "./helpers.mjs";
 import { classifyCodexError, ERROR_HINTS } from "../plugins/codex/scripts/lib/error-hints.mjs";
+import { describeJobFailure } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
@@ -34,7 +35,7 @@ function shortTempDir(prefix) {
   return fs.mkdtempSync(path.join("/tmp", prefix));
 }
 
-function fixture(behavior, errors) {
+function fixture(behavior, errors, extra = {}) {
   const binDir = shortTempDir("cxh-bin-");
   installFakeCodex(binDir, behavior);
   const env = buildEnv(binDir);
@@ -46,7 +47,8 @@ function fixture(behavior, errors) {
     TMPDIR: shortTempDir("cxh-tmp-"),
     CLAUDE_PLUGIN_DATA: shortTempDir("cxh-data-"),
     CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS: "1000",
-    FAKE_CODEX_ERRORS: JSON.stringify(errors)
+    FAKE_CODEX_ERRORS: JSON.stringify(errors),
+    ...extra
   };
 }
 
@@ -186,4 +188,46 @@ test("a failure that matches no known message gets no hint", () => {
   const job = latestJob(repo, env);
   assert.equal(job.errorHint ?? null, null);
   assert.equal(job.errorMessage, "Something else broke.");
+});
+
+// An independent review found that a turn's terminal error was lost when Codex had sent
+// a different error notification first (a retry): the job stored and showed the
+// notification, and the hint came from it. The fixture below fails the turn with an
+// error no notification carried.
+test("a failed turn's terminal error is the stored, shown and saved error, and decides the hint", () => {
+  const env = fixture("turn-error", RECONNECTS, { FAKE_CODEX_FINAL_ERROR: POLICY });
+  const repo = makeRepo();
+
+  const result = companion(["task", "audit the parser"], { cwd: repo, env });
+  assert.notEqual(result.status, 0);
+  assert.ok(result.stdout.includes(POLICY), result.stdout);
+  assert.match(result.stdout, /^Hint: Policy refusal/m);
+
+  const job = latestJob(repo, env);
+  assert.equal(job.errorMessage, POLICY);
+  assert.equal(job.errorKind, "policy-refusal");
+  const stored = companion(["result", job.id], { cwd: repo, env });
+  assert.ok(stored.stdout.includes(POLICY), stored.stdout);
+});
+
+test("foreground task --json gives a failed run's terminal error beside its hint", () => {
+  const env = fixture("turn-error", RECONNECTS, { FAKE_CODEX_FINAL_ERROR: POLICY });
+  const repo = makeRepo();
+
+  const result = companion(["task", "--json", "audit the parser"], { cwd: repo, env });
+  assert.notEqual(result.status, 0);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.errorMessage, POLICY);
+  assert.equal(payload.errorKind, "policy-refusal");
+  assert.match(payload.errorHint, /rephrase/i);
+
+  const plain = companion(["task", "--json", "audit the parser"], { cwd: repo, env: fixture("turn-error", ["Something else broke."]) });
+  assert.equal(JSON.parse(plain.stdout).errorMessage, "Something else broke.", "a failure with no hint still carries its error");
+});
+
+test("the hint is taken from the terminal error first, and from earlier notifications only when it matches nothing", () => {
+  // The stale-login text came in an earlier notification; the turn failed with the policy refusal.
+  assert.equal(describeJobFailure(POLICY, [STALE_LOGIN, POLICY]).errorKind, "policy-refusal");
+  assert.equal(describeJobFailure("stream disconnected", [...RECONNECTS, "stream disconnected"]).errorKind, "never-connected");
+  assert.equal(describeJobFailure("Something else broke.", ["Something else broke."]).errorKind, undefined);
 });

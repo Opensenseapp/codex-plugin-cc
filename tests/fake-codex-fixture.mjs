@@ -519,8 +519,10 @@ rl.on("line", (line) => {
         if (BEHAVIOR === "turn-error") {
           // FAKE_CODEX_ERRORS: a JSON array of error notifications for the turn, in order.
           // Every one but the last is sent with willRetry, as Codex does while it
-          // reconnects; the turn then fails with the last.
+          // reconnects; the turn then fails with the last, or with FAKE_CODEX_FINAL_ERROR
+          // when that is set (a terminal error no notification carried).
           const errors = JSON.parse(process.env.FAKE_CODEX_ERRORS || '["Codex failed."]');
+          const finalError = process.env.FAKE_CODEX_FINAL_ERROR || errors[errors.length - 1];
           send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
           errors.forEach((text, index) => {
             send({
@@ -530,7 +532,7 @@ rl.on("line", (line) => {
           });
           send({
             method: "turn/completed",
-            params: { threadId: thread.id, turn: buildTurn(turnId, "failed", { message: errors[errors.length - 1] }) }
+            params: { threadId: thread.id, turn: buildTurn(turnId, "failed", { message: finalError }) }
           });
           break;
         }

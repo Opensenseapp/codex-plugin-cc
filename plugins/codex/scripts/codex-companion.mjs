@@ -494,6 +494,18 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
+// The error a run ended with: the turn's own terminal error first. Codex can send other
+// error notifications before it (one per reconnect attempt); those stay in
+// result.errorMessages, which the hint table also reads, and in the job log.
+function terminalErrorMessage(result) {
+  for (const text of [result.turn?.error?.message, result.error?.message, result.stderr]) {
+    if (typeof text === "string" && text.trim()) {
+      return text;
+    }
+  }
+  return "";
+}
+
 // For a run that did not complete: its error text, verbatim, and every text the hint
 // table should look at (runTrackedJob classifies them).
 function describeRunFailure(result, failureMessage) {
@@ -555,7 +567,7 @@ async function executeReviewRun(request) {
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
       targetLabel: target.label,
-      ...describeRunFailure(result, result.error?.message ?? result.turn?.error?.message ?? result.stderr)
+      ...describeRunFailure(result, terminalErrorMessage(result))
     };
   }
 
@@ -569,8 +581,7 @@ async function executeReviewRun(request) {
     onProgress: request.onProgress
   });
   const failureMessage =
-    result.error?.message?.trim() ||
-    result.stderr?.trim() ||
+    terminalErrorMessage(result).trim() ||
     (result.status === 0
       ? ""
       : `Codex turn ended with status ${result.turn?.status ?? result.status} before returning a final review verdict.`);
@@ -656,7 +667,7 @@ async function executeTaskRun(request) {
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
-  const failureMessage = result.error?.message ?? result.turn?.error?.message ?? result.stderr ?? "";
+  const failureMessage = terminalErrorMessage(result);
   const rendered = renderTaskResult(
     {
       rawOutput,
