@@ -30,6 +30,7 @@ import { binaryAvailable, isSameProcess, readProcessStartTime, terminateProcessT
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   findJobInOtherWorkspaces,
+  findJobInStateDir,
   generateJobId,
   getConfig,
   isActiveJobStatus,
@@ -429,13 +430,21 @@ function resolveJobWorkspace(cwd, reference) {
     return cwd;
   }
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  if (listJobs(workspaceRoot).some((job) => job.id === reference)) {
+  const ownStateDir = resolveStateDir(workspaceRoot);
+  if (findJobInStateDir(ownStateDir, reference)) {
     return cwd;
   }
-  const found = findJobInOtherWorkspaces(reference, { excludeStateDir: resolveStateDir(workspaceRoot) });
-  if (!found) {
+  const matches = findJobInOtherWorkspaces(reference, { excludeStateDir: ownStateDir });
+  if (matches.length === 0) {
     throw new Error(`No job ${reference} in any Codex workspace.`);
   }
+  if (matches.length > 1) {
+    const places = matches.map((match) => `  ${match.workspaceRoot ?? `(state ${match.stateDir})`}`);
+    throw new Error(
+      [`Job ${reference} is recorded in ${matches.length} workspaces:`, ...places, "Pass --cwd <workspace> to choose one."].join("\n")
+    );
+  }
+  const [found] = matches;
   const target = found.workspaceRoot ?? found.stateDir;
   if (resolveStateDir(target) !== found.stateDir) {
     // The workspace was moved or removed, so its path no longer leads to its state.

@@ -112,9 +112,22 @@ export function resolveJobsDir(cwd) {
   return path.join(resolveStateDir(cwd), JOBS_DIR_NAME);
 }
 
+function assertRealDirectory(dir, label) {
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refusing to use the codex-companion ${label} ${dir}: it is not a real directory.`);
+  }
+}
+
+// A workspace's state directory and its jobs directory must be real directories: a
+// symlink there would carry every job file, and every deletion, outside the state root.
 export function ensureStateDir(cwd) {
   ensurePrivateStateRoot();
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true, mode: 0o700 });
+  const stateDir = resolveStateDir(cwd);
+  const jobsDir = path.join(stateDir, JOBS_DIR_NAME);
+  fs.mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+  assertRealDirectory(stateDir, "state directory");
+  assertRealDirectory(jobsDir, "jobs directory");
 }
 
 export function loadState(cwd) {
@@ -469,42 +482,75 @@ export function isSafeJobId(value) {
   return typeof value === "string" && SAFE_JOB_ID_PATTERN.test(value) && !value.includes("..");
 }
 
-function readJsonIfPresent(filePath) {
+// A regular file read without following a symlink at its last component, or null.
+function readJsonFileNoFollow(filePath) {
   try {
+    if (!fs.lstatSync(filePath).isFile()) {
+      return null;
+    }
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
   } catch {
     return null;
   }
 }
 
+function isRealDirectory(dir) {
+  try {
+    const stat = fs.lstatSync(dir);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// Where a job id is recorded in one state directory: its state.json entry, and its job
+// file. Only real directories and regular files are read, so nothing outside the state
+// directory is reached through a symlink.
+export function findJobInStateDir(stateDir, jobId) {
+  if (!isSafeJobId(jobId) || !isRealDirectory(stateDir)) {
+    return null;
+  }
+  const jobsDir = path.join(stateDir, JOBS_DIR_NAME);
+  const jobFile = isRealDirectory(jobsDir) ? readJsonFileNoFollow(path.join(jobsDir, `${jobId}.json`)) : null;
+  const stateEntry = readJsonFileNoFollow(path.join(stateDir, STATE_FILE_NAME))?.jobs?.find?.((job) => job?.id === jobId) ?? null;
+  const stored = jobFile?.id === jobId ? jobFile : null;
+  if (!stateEntry && !stored) {
+    return null;
+  }
+  return { stateDir, workspaceRoot: stateEntry?.workspaceRoot ?? stored?.workspaceRoot ?? null, stateEntry, jobFile: stored };
+}
+
 // State is kept per workspace, so a job started in another checkout or worktree is not
 // in this one. Look for a full job id in every other workspace's state directory under
-// the state root, by its job file or its state.json entry.
+// the state root, by its job file or its state.json entry, and return every match: the
+// caller must not pick one of several.
 export function findJobInOtherWorkspaces(jobId, options = {}) {
   if (!isFullJobId(jobId)) {
-    return null;
+    return [];
   }
+  const stateRoot = resolveStateRoot();
   let entries;
   try {
-    entries = fs.readdirSync(resolveStateRoot(), { withFileTypes: true });
+    entries = fs.readdirSync(stateRoot, { withFileTypes: true });
   } catch {
-    return null;
+    return [];
   }
+  const matches = [];
   for (const entry of entries) {
+    // Dirent types come from lstat: a symlinked state directory is skipped here.
     if (!entry.isDirectory()) {
       continue;
     }
-    const stateDir = path.join(resolveStateRoot(), entry.name);
+    const stateDir = path.join(stateRoot, entry.name);
     if (stateDir === options.excludeStateDir) {
       continue;
     }
-    const jobFile = readJsonIfPresent(path.join(stateDir, JOBS_DIR_NAME, `${jobId}.json`));
-    const stateEntry = readJsonIfPresent(path.join(stateDir, STATE_FILE_NAME))?.jobs?.find?.((job) => job?.id === jobId) ?? null;
-    if (stateEntry || jobFile?.id === jobId) {
-      return { stateDir, workspaceRoot: stateEntry?.workspaceRoot ?? jobFile?.workspaceRoot ?? null };
+    const found = findJobInStateDir(stateDir, jobId);
+    if (found) {
+      matches.push(found);
     }
   }
-  return null;
+  return matches;
 }
 
 export function upsertJob(cwd, jobPatch) {

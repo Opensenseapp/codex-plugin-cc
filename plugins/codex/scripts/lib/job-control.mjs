@@ -4,6 +4,7 @@ import { getSessionRuntimeStatus } from "./codex.mjs";
 import {
   getConfig,
   isActiveJobStatus,
+  isFullJobId,
   isTerminalJobStatus,
   listJobs,
   readJobFile,
@@ -141,6 +142,7 @@ function repairStateEntry(workspaceRoot, job) {
   updateState(workspaceRoot, (state) => {
     const index = state.jobs.findIndex((candidate) => candidate.id === job.id);
     if (index === -1) {
+      // A job known only by its job file: the file was repaired, and reads carry it.
       return;
     }
     const next = { ...state.jobs[index] };
@@ -174,6 +176,36 @@ function persistJobView(workspaceRoot, view) {
       writeOutputFile(outputFile, renderJobFailureOutput({ ...(view.stored ?? {}), ...view.job, outputFile: null }));
     }
   }
+}
+
+// A job file read as an index entry: what state.json would hold for it.
+function entryFromJobFile(stored) {
+  const { request: _request, result: _result, rendered: _rendered, ...entry } = stored;
+  return entry;
+}
+
+// The index entry of a job, or, for a job known only by its job file (its entry was
+// lost, or pruned while the file stayed), the job file read as one.
+function findJobEntry(workspaceRoot, jobId) {
+  const entry = listJobs(workspaceRoot).find((candidate) => candidate.id === jobId);
+  if (entry) {
+    return entry;
+  }
+  const stored = readJobFileIfPresent(workspaceRoot, jobId);
+  return stored?.id === jobId ? entryFromJobFile(stored) : null;
+}
+
+// The index entries a reference is matched against. A full job id with no entry is
+// looked up by its job file too, so a job the lookup found is also the job selected.
+function listJobEntries(workspaceRoot, reference) {
+  const jobs = listJobs(workspaceRoot);
+  if (isFullJobId(reference) && !jobs.some((job) => job.id === reference)) {
+    const fileOnly = findJobEntry(workspaceRoot, reference);
+    if (fileOnly) {
+      jobs.push(fileOnly);
+    }
+  }
+  return jobs;
 }
 
 // An unfinished state.json entry is checked against its job file and, when reconciling,
@@ -213,6 +245,13 @@ function refreshJob(workspaceRoot, entry, options) {
 // reconcile, a queued or running job whose worker is gone is marked failed.
 export function loadTrackedJobs(workspaceRoot, options = {}) {
   return listJobs(workspaceRoot).map((entry) => refreshJob(workspaceRoot, entry, options));
+}
+
+// One job, by reference, as loadTrackedJobs would show it. Only the job selected is
+// checked and repaired, never the rest of the index.
+function loadTrackedJob(workspaceRoot, reference, options = {}) {
+  const selected = matchJobReference(sortJobsNewestFirst(listJobEntries(workspaceRoot, reference)), reference);
+  return selected ? refreshJob(workspaceRoot, selected, options) : null;
 }
 
 export function sortJobsNewestFirst(jobs) {
@@ -448,8 +487,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(loadTrackedJobs(workspaceRoot, { reconcile: true, env: options.env }));
-  const selected = matchJobReference(jobs, reference);
+  const selected = loadTrackedJob(workspaceRoot, reference, { reconcile: true, env: options.env, deadline: options.deadline });
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
   }
@@ -462,17 +500,16 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const trackedJobs = loadTrackedJobs(workspaceRoot, { reconcile: true, env: options.env });
-  const jobs = sortJobsNewestFirst(reference ? trackedJobs : filterJobsForCurrentSession(trackedJobs));
 
   if (reference) {
-    const selected = matchJobReference(jobs, reference);
+    const selected = loadTrackedJob(workspaceRoot, reference, { reconcile: true, env: options.env });
     if (selected.status === "queued" || selected.status === "running") {
       throw new Error(`Job ${selected.id} is still ${selected.status}. Check /codex:status and try again once it finishes.`);
     }
     return { workspaceRoot, job: selected };
   }
 
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(loadTrackedJobs(workspaceRoot, { reconcile: true, env: options.env })));
   const selected = matchJobReference(
     jobs,
     reference,
@@ -493,20 +530,24 @@ export function resolveResultJob(cwd, reference, options = {}) {
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(loadTrackedJobs(workspaceRoot));
-  const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   if (reference) {
-    const finished = jobs.find((job) => job.id === reference && !isActiveJobStatus(job.status));
+    const entries = sortJobsNewestFirst(listJobEntries(workspaceRoot, reference));
+    const finished = entries.find((job) => job.id === reference && !isActiveJobStatus(job.status));
     if (finished) {
       throw new Error(`Job ${finished.id} is already ${finished.status}; there is nothing to cancel.`);
     }
-    const selected = matchJobReference(activeJobs, reference);
-    if (!selected) {
-      throw new Error(`No active job found for "${reference}".`);
-    }
-    return { workspaceRoot, job: selected };
+    const candidate = matchJobReference(
+      entries.filter((job) => isActiveJobStatus(job.status)),
+      reference
+    );
+    // The job file can be further along than the entry; the cancel itself decides
+    // under the state lock.
+    return { workspaceRoot, job: refreshJob(workspaceRoot, candidate, {}) };
   }
+
+  const jobs = sortJobsNewestFirst(loadTrackedJobs(workspaceRoot));
+  const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   const sessionScopedActiveJobs = filterJobsForCurrentSession(activeJobs, options);
 
