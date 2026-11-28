@@ -13,8 +13,9 @@ import {
   withStateLock,
   writeJobFile
 } from "./state.mjs";
+import { writeOutputFile } from "./output-file.mjs";
 import { isRecordedProcessGone } from "./process.mjs";
-import { appendLogLine, nowIso, SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { appendLogLine, nowIso, renderJobFailureOutput, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
@@ -36,6 +37,7 @@ const STORED_LIFECYCLE_FIELDS = [
   "errorMessage",
   "errorHint",
   "errorKind",
+  "outputFileError",
   "logFile",
   "updatedAt"
 ];
@@ -166,6 +168,11 @@ function persistJobView(workspaceRoot, view) {
   repairStateEntry(workspaceRoot, view.job);
   if (view.reconciled) {
     appendLogLine(view.job.logFile, `Marked failed: ${view.reconciled}`);
+    // The worker died before it could write the job's --output file.
+    const outputFile = view.stored?.outputFile ?? view.job.outputFile;
+    if (outputFile) {
+      writeOutputFile(outputFile, renderJobFailureOutput({ ...(view.stored ?? {}), ...view.job, outputFile: null }));
+    }
   }
 }
 

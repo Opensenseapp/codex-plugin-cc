@@ -151,6 +151,9 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
   }
+  if (job.outputFile) {
+    lines.push(`  ${formatOutputFileLine(job)}`);
+  }
   if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
     lines.push(`  Cancel: /codex:cancel ${job.id}`);
   }
@@ -433,12 +436,22 @@ export function appendErrorHint(output, failure = {}) {
   return `${text.trimEnd()}${text.trim() ? "\n\n" : ""}${lines.join("\n")}\n`;
 }
 
-export function renderStoredJobResult(job, storedJob) {
+function formatOutputFileLine(job) {
+  return `Output file: ${job.outputFile}${job.outputFileError ? ` (not written: ${job.outputFileError})` : ""}`;
+}
+
+export function renderStoredJobResult(job, storedJob, options = {}) {
   const failure =
     job.status === "failed"
       ? { errorMessage: storedJob?.errorMessage ?? job.errorMessage, errorHint: storedJob?.errorHint ?? job.errorHint }
       : {};
-  return appendErrorHint(renderStoredJobOutput(job, storedJob), failure);
+  const output = appendErrorHint(renderStoredJobOutput(job, storedJob), failure);
+  const outputFile = storedJob?.outputFile ?? job.outputFile;
+  if (!outputFile || options.showOutputFile === false) {
+    return output;
+  }
+  const line = formatOutputFileLine({ outputFile, outputFileError: storedJob?.outputFileError ?? job.outputFileError });
+  return `${output.trimEnd()}\n\n${line}\n`;
 }
 
 function renderStoredJobOutput(job, storedJob) {

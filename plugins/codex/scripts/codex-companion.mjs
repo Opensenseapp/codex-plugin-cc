@@ -24,6 +24,7 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { readTaskPrompt } from "./lib/task-prompt.mjs";
+import { resolveOutputFile, writeOutputFile } from "./lib/output-file.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, isSameProcess, readProcessStartTime, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
@@ -62,6 +63,7 @@ import {
   createProgressReporter,
   JobAlreadyFinishedError,
   nowIso,
+  renderJobFailureOutput,
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
@@ -96,12 +98,21 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--json] [--cwd <dir>] [--output <file>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--prompt-file <path>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json] [--cwd <dir>]",
       "  node scripts/codex-companion.mjs status <job-id> --wait [--timeout-ms <ms>] [--poll-interval-ms <ms>] [--stall-ms <ms>] [--json] [--cwd <dir>]",
       "  node scripts/codex-companion.mjs result [job-id] [--json] [--cwd <dir>]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json] [--cwd <dir>]",
+      "",
+      "task --cwd <dir> runs Codex in the git checkout that contains <dir>, or in <dir> itself outside a",
+      "checkout. With --write that is where Codex can write (besides its temporary folders); it can",
+      "still read other paths given by absolute path. The prompt comes from the arguments,",
+      "--prompt-file, or stdin.",
+      "task --output <file> saves the final output to <file> when the job ends, failed jobs included (the",
+      "file then holds the error). The path must be absolute and outside the plugin's state folder;",
+      "missing folders are created, and the file is written atomically with mode 0600. task --background",
+      "--json prints one JSON object whose jobId field is the job id.",
       "",
       "Jobs belong to the workspace (git checkout or worktree) they were started in; --cwd <dir> picks",
       "another workspace than the current directory's. status, result and cancel given a full job id",
@@ -678,7 +689,8 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
 }
 
 function renderQueuedTaskLaunch(payload) {
-  return `${payload.title} started in the background as ${payload.jobId}. Check /codex:status ${payload.jobId} for progress.\n`;
+  const saved = payload.outputFile ? ` Its output will be saved to ${payload.outputFile}.` : "";
+  return `${payload.title} started in the background as ${payload.jobId}. Check /codex:status ${payload.jobId} for progress.${saved}\n`;
 }
 
 function getJobKindLabel(kind, jobClass) {
@@ -688,7 +700,7 @@ function getJobKindLabel(kind, jobClass) {
   return jobClass === "review" ? "review" : "rescue";
 }
 
-function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false }) {
+function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false, outputFile = null }) {
   return createJobRecord({
     id: generateJobId(prefix),
     kind,
@@ -697,7 +709,8 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
     workspaceRoot,
     jobClass,
     summary,
-    write
+    write,
+    ...(outputFile ? { outputFile } : {})
   });
 }
 
@@ -713,7 +726,7 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write) {
+function buildTaskJob(workspaceRoot, taskMetadata, write, outputFile = null) {
   return createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -721,7 +734,8 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
     workspaceRoot,
     jobClass: "task",
     summary: taskMetadata.summary,
-    write
+    write,
+    outputFile
   });
 }
 
@@ -802,7 +816,7 @@ function spawnDetachedTaskWorker(cwd, jobId) {
 // Mark a background job failed in its job file, state.json and log, unless it already
 // finished. A worker that dies before running its job would otherwise leave it queued.
 function recordWorkerFailure(workspaceRoot, jobId, message) {
-  const logFile = withStateLock(workspaceRoot, () => {
+  const failed = withStateLock(workspaceRoot, () => {
     const existing = readJobFileIfPresent(workspaceRoot, jobId);
     if (existing && isTerminalJobStatus(existing.status)) {
       return null;
@@ -820,9 +834,15 @@ function recordWorkerFailure(workspaceRoot, jobId, message) {
     const { request: _request, result: _result, rendered: _rendered, ...entry } = record;
     writeJobFile(workspaceRoot, jobId, record);
     upsertJob(workspaceRoot, entry);
-    return record.logFile;
+    return record;
   });
-  appendLogLine(logFile, `Background worker failed: ${message}`);
+  if (!failed) {
+    return;
+  }
+  appendLogLine(failed.logFile, `Background worker failed: ${message}`);
+  if (failed.outputFile) {
+    writeOutputFile(failed.outputFile, renderJobFailureOutput({ ...failed, outputFile: null }));
+  }
 }
 
 // The worker reads this record when it starts, so the record is written first and the
@@ -868,7 +888,8 @@ function enqueueBackgroundTask(cwd, job, request) {
       status: "queued",
       title: job.title,
       summary: job.summary,
-      logFile
+      logFile,
+      ...(job.outputFile ? { outputFile: job.outputFile } : {})
     },
     logFile
   };
@@ -942,13 +963,15 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file", "turn-timeout-ms"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "turn-timeout-ms", "output"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
     aliasMap: {
       m: "model"
     }
   });
 
+  // Checked first, so a bad path is refused before any work starts.
+  const outputFile = resolveOutputFile(options.output);
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
@@ -970,7 +993,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, write, outputFile);
     const request = buildTaskRequest({
       cwd,
       model,
@@ -988,7 +1011,7 @@ async function handleTask(argv) {
   // Foreground path only; the background branch returned above.
   applyTurnTimeoutOption(options);
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, outputFile);
   await runForegroundCommand(
     job,
     (progress) =>

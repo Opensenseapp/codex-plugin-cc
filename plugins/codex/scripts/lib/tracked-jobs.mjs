@@ -10,7 +10,9 @@ import {
   writeJobFile
 } from "./state.mjs";
 import { classifyCodexError } from "./error-hints.mjs";
+import { writeOutputFile } from "./output-file.mjs";
 import { readProcessStartTime } from "./process.mjs";
+import { appendErrorHint, renderStoredJobResult } from "./render.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -159,6 +161,26 @@ export function describeJobFailure(errorMessage, texts = [errorMessage]) {
   };
 }
 
+// What a failed job's output file holds when Codex gave no output of its own: the same
+// report `result` prints for it.
+export function renderJobFailureOutput(job) {
+  return renderStoredJobResult({ ...job, status: "failed" }, null, { showOutputFile: false });
+}
+
+// Save a finished job's output to its --output file, if it has one. Returns the fields
+// to record: the reason, when the file could not be written.
+function saveJobOutput(job, content) {
+  if (!job.outputFile) {
+    return {};
+  }
+  const outputFileError = writeOutputFile(job.outputFile, content);
+  if (outputFileError) {
+    appendLogLine(job.logFile, `Could not write the output file ${job.outputFile}: ${outputFileError}`);
+    return { outputFileError };
+  }
+  return {};
+}
+
 // Write a finished record unless the job was cancelled meanwhile: a cancel wins.
 function recordFinishedJob(workspaceRoot, jobId, buildRecord, statePatch) {
   withStateLock(workspaceRoot, () => {
@@ -201,6 +223,9 @@ export async function runTrackedJob(job, runner, options = {}) {
       ? { ...runnerExecution, ...failure, payload: { ...runnerExecution.payload, errorHint: failure.errorHint, errorKind: failure.errorKind } }
       : { ...runnerExecution, ...failure };
     delete execution.errorTexts;
+    // Written before the job is recorded as finished, so a caller that sees it finished
+    // can read the file at once.
+    const saved = saveJobOutput(runningRecord, appendErrorHint(execution.rendered, failure));
     const completedAt = nowIso();
     recordFinishedJob(
       job.workspaceRoot,
@@ -214,6 +239,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         phase: completionStatus === "completed" ? "done" : "failed",
         completedAt,
         ...failure,
+        ...saved,
         result: execution.payload,
         rendered: execution.rendered
       }),
@@ -225,7 +251,8 @@ export async function runTrackedJob(job, runner, options = {}) {
         phase: completionStatus === "completed" ? "done" : "failed",
         pid: null,
         completedAt,
-        ...failure
+        ...failure,
+        ...saved
       }
     );
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
@@ -233,6 +260,7 @@ export async function runTrackedJob(job, runner, options = {}) {
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const failure = describeJobFailure(errorMessage);
+    const saved = saveJobOutput(runningRecord, renderJobFailureOutput({ ...runningRecord, ...failure }));
     const completedAt = nowIso();
     recordFinishedJob(
       job.workspaceRoot,
@@ -242,6 +270,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         status: "failed",
         phase: "failed",
         ...failure,
+        ...saved,
         pid: null,
         completedAt,
         logFile: options.logFile ?? job.logFile ?? existing?.logFile ?? null
@@ -251,6 +280,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         phase: "failed",
         pid: null,
         ...failure,
+        ...saved,
         completedAt
       }
     );
