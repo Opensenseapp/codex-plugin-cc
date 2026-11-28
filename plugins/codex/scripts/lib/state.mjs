@@ -5,7 +5,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { writeFileAtomic } from "./fs.mjs";
-import { isRecordedProcessGone, readProcessStartTime } from "./process.mjs";
+import { probeRecordedProcess, PS_TIMEOUT_MS, readProcessStartTime } from "./process.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
@@ -13,6 +13,10 @@ const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
 const LOCK_FILE_NAME = "state.lock";
+const LOCK_GUARD_SUFFIX = ".breaking";
+// state.lock is broken under state.lock.breaking, and that guard under
+// state.lock.breaking.breaking, which is never broken automatically.
+const LOCK_LEVELS = 3;
 const MAX_JOBS = 50;
 const DEFAULT_LOCK_TIMEOUT_MS = 10000;
 const LOCK_POLL_MS = 10;
@@ -141,16 +145,29 @@ function pruneJobs(jobs) {
     .slice(0, MAX_JOBS);
 }
 
-function removeFileIfExists(filePath) {
-  if (filePath && fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
+// The files of a job that a write drops from the index: its job file and log, in the
+// jobs directory. Its recorded logFile is deleted too when it is a .log file directly in
+// the jobs directory; one recorded anywhere else is left alone, since state.json names
+// it and nothing outside the jobs directory is this plugin's to delete.
+function removeJobArtifacts(cwd, job) {
+  const jobsDir = resolveJobsDir(cwd);
+  const files = isSafeJobId(job?.id) ? [path.join(jobsDir, `${job.id}.json`), path.join(jobsDir, `${job.id}.log`)] : [];
+  if (typeof job?.logFile === "string" && job.logFile.endsWith(".log") && path.dirname(path.resolve(job.logFile)) === jobsDir) {
+    files.push(path.resolve(job.logFile));
+  }
+  for (const file of files) {
+    fs.rmSync(file, { force: true });
   }
 }
 
-function writeState(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
+// Write state.json. baseJobs are the jobs the caller started from: a job's files are
+// deleted only when the caller saw it (in baseJobs or in its own list) and this write
+// drops it. A job added by another process after the caller read the state is never
+// deleted here, even if the caller's list is out of date.
+function writeState(cwd, state, baseJobs = state.jobs ?? []) {
   ensureStateDir(cwd);
-  const nextJobs = pruneJobs(state.jobs ?? []);
+  const givenJobs = state.jobs ?? [];
+  const nextJobs = pruneJobs(givenJobs);
   const nextState = {
     version: STATE_VERSION,
     config: {
@@ -161,18 +178,22 @@ function writeState(cwd, state) {
   };
 
   const retainedIds = new Set(nextJobs.map((job) => job.id));
-  for (const job of previousJobs) {
-    if (retainedIds.has(job.id)) {
-      continue;
+  const dropped = new Map();
+  for (const job of [...baseJobs, ...givenJobs]) {
+    if (job?.id && !retainedIds.has(job.id)) {
+      dropped.set(job.id, job);
     }
-    removeJobFile(resolveJobFile(cwd, job.id));
-    removeFileIfExists(job.logFile);
+  }
+  for (const job of dropped.values()) {
+    removeJobArtifacts(cwd, job);
   }
 
   writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
   return nextState;
 }
 
+// Replace the index with the given jobs (pruned to the newest 50). Only the files of
+// jobs it was given and then pruned are deleted.
 export function saveState(cwd, state) {
   return withStateLock(cwd, () => writeState(cwd, state));
 }
@@ -180,12 +201,14 @@ export function saveState(cwd, state) {
 // Every worker updates the one state.json of its workspace. An atomic rename keeps
 // readers from seeing a torn file, but two unserialized read-modify-writes still lose
 // one update: a worker's "completed" entry was put back to "running" by another
-// worker's progress update. Writers therefore hold the workspace's state lock.
+// worker's progress update. Writers therefore hold the workspace's state lock, and read
+// the state under it.
 export function updateState(cwd, mutate) {
   return withStateLock(cwd, () => {
     const state = loadState(cwd);
+    const baseJobs = [...state.jobs];
     mutate(state);
-    return writeState(cwd, state);
+    return writeState(cwd, state, baseJobs);
   });
 }
 
@@ -196,24 +219,51 @@ export function resolveStateLockFile(cwd) {
 const heldLocks = new Map();
 let ownStartTime;
 
-function ownProcessStartTime() {
-  if (ownStartTime === undefined) {
-    ownStartTime = readProcessStartTime(process.pid);
+// This process's start time, as other processes will read it with ps. A read that a
+// deadline cut short of ps's full time budget and that failed is not remembered, so a
+// later call can still learn it; any other answer is read once per process.
+function ownProcessStartTime(deadline) {
+  if (ownStartTime !== undefined) {
+    return ownStartTime;
   }
-  return ownStartTime;
+  const fullBudget = deadline == null || deadline - Date.now() >= PS_TIMEOUT_MS;
+  const startedAt = readProcessStartTime(process.pid, { deadline });
+  if (startedAt != null || fullBudget) {
+    ownStartTime = startedAt;
+  }
+  return startedAt;
 }
 
 function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  if (ms > 0) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  }
 }
 
-// The lock file is created complete or not at all: write the holder record to a
-// private temporary file, then hard-link it into place, which fails if the lock exists.
-function tryCreateLock(lockFile, content) {
-  const tmpFile = `${lockFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+function lockLevelPath(lockFile, level) {
+  return lockFile + LOCK_GUARD_SUFFIX.repeat(level);
+}
+
+// A holder record, made at the moment it is offered: acquiredAt is when the lock (or
+// guard) was taken, not when the wait for it began.
+function holderRecord(pidStartedAt) {
+  return JSON.stringify({
+    pid: process.pid,
+    pidStartedAt,
+    token: randomBytes(8).toString("hex"),
+    acquiredAt: nowIso()
+  });
+}
+
+// Create filePath holding content, or return false when it exists. The file appears
+// complete or not at all: the record goes to a private temporary file, which is then
+// hard-linked into place; link fails if the path exists (O_EXCL semantics, with no
+// moment at which the file exists but is empty).
+function createExclusive(filePath, content) {
+  const tmpFile = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmpFile, content, { encoding: "utf8", mode: 0o600 });
   try {
-    fs.linkSync(tmpFile, lockFile);
+    fs.linkSync(tmpFile, filePath);
     return true;
   } catch (error) {
     if (error?.code === "EEXIST") {
@@ -225,10 +275,12 @@ function tryCreateLock(lockFile, content) {
   }
 }
 
-function readLock(lockFile) {
+// The lock or guard file at filePath: its content, parsed holder and inode, all of the
+// one file that was opened. null when there is none.
+function readHolderFile(filePath) {
   let fd;
   try {
-    fd = fs.openSync(lockFile, "r");
+    fd = fs.openSync(filePath, "r");
   } catch (error) {
     if (error?.code === "ENOENT") {
       return null;
@@ -236,6 +288,7 @@ function readLock(lockFile) {
     throw error;
   }
   try {
+    const stat = fs.fstatSync(fd, { bigint: true });
     const raw = fs.readFileSync(fd, "utf8");
     let holder = null;
     try {
@@ -243,59 +296,133 @@ function readLock(lockFile) {
     } catch {
       holder = null;
     }
-    return { raw, holder, mtimeMs: fs.fstatSync(fd).mtimeMs };
+    return { raw, holder, dev: stat.dev, ino: stat.ino };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-// A lock is stale once its holder is gone or its pid now names another process. A
-// record that cannot be read is treated as stale only after a full lock timeout.
-function isLockStale(observed, timeoutMs) {
-  const holder = observed.holder;
+function isSameHolderFile(left, right) {
+  return Boolean(left && right) && left.dev === right.dev && left.ino === right.ino && left.raw === right.raw;
+}
+
+// A holder is gone only on positive evidence (probeRecordedProcess). A record that
+// cannot be read, or names no pid, is never assumed gone, whatever its age.
+function isHolderGone(observed, deadline) {
+  const holder = observed?.holder;
   if (!holder || !Number.isInteger(holder.pid)) {
-    return Date.now() - observed.mtimeMs > timeoutMs;
+    return false;
   }
-  return isRecordedProcessGone(holder.pid, holder.pidStartedAt ?? null);
+  return probeRecordedProcess(holder.pid, holder.pidStartedAt ?? null, { deadline }) === "gone";
 }
 
-// Move the stale lock aside before deleting it, and put it back if what was moved is
-// not the lock that was judged stale (another process took the lock in between).
-function breakStaleLock(lockFile, observedRaw) {
-  const aside = `${lockFile}.${process.pid}.${randomBytes(4).toString("hex")}.stale`;
+// Delete filePath only while it holds exactly the record observed (same inode, same
+// content). Safe only under the guard one level up: then no other breaker acts on it,
+// its holder is gone and cannot release it, and nobody can create a new file there
+// while it exists, so it cannot change between this check and the unlink.
+function removeIfUnchanged(filePath, observed) {
+  if (!isSameHolderFile(readHolderFile(filePath), observed)) {
+    return false;
+  }
   try {
-    fs.renameSync(lockFile, aside);
+    fs.unlinkSync(filePath);
   } catch (error) {
-    if (error?.code === "ENOENT") {
-      return;
+    if (error?.code !== "ENOENT") {
+      throw error;
     }
-    throw error;
   }
-  try {
-    if (fs.readFileSync(aside, "utf8") !== observedRaw) {
-      try {
-        fs.linkSync(aside, lockFile);
-      } catch {
-        // Someone else holds the lock now; theirs stands.
-      }
-    }
-  } finally {
-    fs.rmSync(aside, { force: true });
-  }
+  return true;
 }
 
-function releaseLock(lockFile, content) {
+// Release a lock or guard this process holds. Nobody else removes a file whose holder
+// is alive, so the file read here is still ours when it is unlinked.
+function releaseHeld(filePath, content) {
   try {
-    if (fs.readFileSync(lockFile, "utf8") === content) {
-      fs.unlinkSync(lockFile);
+    if (fs.readFileSync(filePath, "utf8") === content) {
+      fs.unlinkSync(filePath);
     }
   } catch {
     // Already gone, or unreadable: the next writer recovers it once this process exits.
   }
 }
 
-// Run fn while holding this workspace's state lock. The lock is re-entrant within a
-// process, so a locked section may call updateState or upsertJob.
+// Remove the file at `level` (observed, whose holder is gone) while holding the guard
+// at level + 1. Returns null when that was done or is no longer needed, or the path of
+// the guard that is in the way.
+function breakStaleHolder(lockFile, level, observed, deadline, pidStartedAt) {
+  const target = lockLevelPath(lockFile, level);
+  const guard = lockLevelPath(lockFile, level + 1);
+  const guardContent = holderRecord(pidStartedAt);
+  if (!createExclusive(guard, guardContent)) {
+    // Another process is breaking it; a guard is held for a few file operations. A
+    // guard whose holder is gone is broken in turn, under the guard above it. The top
+    // guard is never broken automatically.
+    if (level + 2 < LOCK_LEVELS) {
+      const guardObserved = readHolderFile(guard);
+      if (guardObserved && isHolderGone(guardObserved, deadline)) {
+        return breakStaleHolder(lockFile, level + 1, guardObserved, deadline, pidStartedAt);
+      }
+    }
+    return guard;
+  }
+  try {
+    removeIfUnchanged(target, observed);
+  } finally {
+    releaseHeld(guard, guardContent);
+  }
+  return null;
+}
+
+function describeHolder(observed) {
+  const holder = observed?.holder;
+  if (!holder || !Number.isInteger(holder.pid)) {
+    return "its holder record cannot be read";
+  }
+  return `held by pid ${holder.pid}, which is running or cannot be checked`;
+}
+
+// Take the lock file, waiting until deadline. A lock is taken from its holder only once
+// the holder is positively gone, and only under the breaking guard.
+function acquireLock(lockFile, deadline, timeoutMs) {
+  // Critical sections take milliseconds, so the holder's identity (a ps call) is
+  // checked only once a wait has lasted a while.
+  let nextHolderCheck = Date.now() + LOCK_HOLDER_CHECK_MS;
+  let observed = null;
+  let blockingGuard = null;
+  // Read once: without it (ps failing or out of time) the record says null, and the lock
+  // can then only be taken from this process once its pid is gone.
+  const pidStartedAt = ownProcessStartTime(deadline);
+  for (;;) {
+    const content = holderRecord(pidStartedAt);
+    if (createExclusive(lockFile, content)) {
+      return content;
+    }
+    observed = readHolderFile(lockFile);
+    if (observed && Date.now() >= nextHolderCheck) {
+      nextHolderCheck = Date.now() + LOCK_HOLDER_CHECK_MS;
+      if (isHolderGone(observed, deadline)) {
+        blockingGuard = breakStaleHolder(lockFile, 0, observed, deadline, pidStartedAt);
+        if (!blockingGuard) {
+          continue;
+        }
+      }
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const detail = blockingGuard
+        ? `its holder is gone, but the guard ${blockingGuard} is in the way. If no codex-companion process is running, remove ${blockingGuard}.`
+        : `${describeHolder(observed)}. If no codex-companion process is running, remove ${lockFile}.`;
+      throw new Error(`Timed out after ${timeoutMs} ms waiting for the codex-companion state lock ${lockFile}: ${detail}`);
+    }
+    if (observed) {
+      sleepSync(Math.min(remaining, LOCK_POLL_MS + Math.floor(Math.random() * LOCK_POLL_MS)));
+    }
+  }
+}
+
+// Run fn while holding this workspace's state lock, waiting at most options.timeoutMs
+// (default 10 s) for it. The lock is re-entrant within a process, so a locked section
+// may call updateState or upsertJob.
 export function withStateLock(cwd, fn, options = {}) {
   ensureStateDir(cwd);
   const lockFile = resolveStateLockFile(cwd);
@@ -309,43 +436,14 @@ export function withStateLock(cwd, fn, options = {}) {
     }
   }
 
-  const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-  const content = JSON.stringify({
-    pid: process.pid,
-    pidStartedAt: ownProcessStartTime(),
-    token: randomBytes(8).toString("hex"),
-    acquiredAt: nowIso()
-  });
-  const deadline = Date.now() + timeoutMs;
-  // Critical sections take milliseconds, so the holder's identity (a ps call) is
-  // checked only once a wait has lasted a while.
-  let nextHolderCheck = Date.now() + LOCK_HOLDER_CHECK_MS;
-  while (!tryCreateLock(lockFile, content)) {
-    const observed = readLock(lockFile);
-    if (observed && Date.now() >= nextHolderCheck) {
-      nextHolderCheck = Date.now() + LOCK_HOLDER_CHECK_MS;
-      if (isLockStale(observed, timeoutMs)) {
-        breakStaleLock(lockFile, observed.raw);
-        continue;
-      }
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(
-        `Timed out after ${timeoutMs} ms waiting for the codex-companion state lock ${lockFile}` +
-          (observed?.holder?.pid ? ` (held by pid ${observed.holder.pid}).` : ".")
-      );
-    }
-    if (observed) {
-      sleepSync(LOCK_POLL_MS + Math.floor(Math.random() * LOCK_POLL_MS));
-    }
-  }
-
+  const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
+  const content = acquireLock(lockFile, Date.now() + timeoutMs, timeoutMs);
   heldLocks.set(lockFile, 1);
   try {
     return fn();
   } finally {
     heldLocks.delete(lockFile);
-    releaseLock(lockFile, content);
+    releaseHeld(lockFile, content);
   }
 }
 
@@ -360,6 +458,15 @@ const FULL_JOB_ID_PATTERN = /^[a-z]+-[0-9a-z]{8,}-[0-9a-z]{1,6}$/;
 
 export function isFullJobId(value) {
   return typeof value === "string" && FULL_JOB_ID_PATTERN.test(value);
+}
+
+// An id that can name a file in the jobs directory: no separator, no "..", nothing
+// hidden. Ids come from generateJobId, but state.json and job files are read back from
+// disk, so an id is checked again before a path is built from it.
+const SAFE_JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isSafeJobId(value) {
+  return typeof value === "string" && SAFE_JOB_ID_PATTERN.test(value) && !value.includes("..");
 }
 
 function readJsonIfPresent(filePath) {
@@ -483,26 +590,27 @@ export function readJobFile(jobFile) {
 
 // The job file, or null when it is missing or unreadable.
 export function readJobFileIfPresent(cwd, jobId) {
-  const jobFile = resolveJobFile(cwd, jobId);
   try {
-    return readJobFile(jobFile);
+    return readJobFile(resolveJobFile(cwd, jobId));
   } catch {
     return null;
   }
 }
 
-function removeJobFile(jobFile) {
-  if (fs.existsSync(jobFile)) {
-    fs.unlinkSync(jobFile);
+function assertSafeJobId(jobId) {
+  if (!isSafeJobId(jobId)) {
+    throw new Error(`Invalid job id ${JSON.stringify(jobId)}: a job id names a file in the jobs directory.`);
   }
 }
 
 export function resolveJobLogFile(cwd, jobId) {
+  assertSafeJobId(jobId);
   ensureStateDir(cwd);
   return path.join(resolveJobsDir(cwd), `${jobId}.log`);
 }
 
 export function resolveJobFile(cwd, jobId) {
+  assertSafeJobId(jobId);
   ensureStateDir(cwd);
   return path.join(resolveJobsDir(cwd), `${jobId}.json`);
 }
