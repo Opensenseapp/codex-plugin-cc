@@ -166,6 +166,49 @@ exec /bin/ps "$@"
   return dir;
 }
 
+async function deadPid() {
+  const pid = spawnSleeper();
+  process.kill(pid, "SIGKILL");
+  await waitFor(() => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return error?.code === "ESRCH";
+    }
+  });
+  return pid;
+}
+
+function minutesAgo(minutes) {
+  return new Date(Date.now() - minutes * 60000).toISOString();
+}
+
+// A job as the state.json entry and the job file both record it.
+function trackedJob(workspace, id, fields) {
+  const logFile = path.join(stateDirOf(workspace), "jobs", `${id}.log`);
+  return {
+    id,
+    kind: "task",
+    kindLabel: "rescue",
+    title: "Codex Task",
+    jobClass: "task",
+    summary: "Investigate the failing test",
+    logFile,
+    createdAt: minutesAgo(10),
+    updatedAt: minutesAgo(9),
+    ...fields
+  };
+}
+
+function writeTrackedJobs(workspace, jobs) {
+  writeJobs(workspace, {
+    stateJobs: jobs,
+    jobFiles: Object.fromEntries(jobs.map((job) => [job.id, job])),
+    logs: Object.fromEntries(jobs.map((job) => [job.id, "[2026-11-21T10:00:00.000Z] Starting Codex Task.\n"]))
+  });
+}
+
 function readState(workspace) {
   const stateFile = probe(`import { resolveStateFile } from ${STATE}; console.log(resolveStateFile(process.argv[1]));`, [workspace]).trim();
   return JSON.parse(fs.readFileSync(stateFile, "utf8"));
@@ -451,4 +494,122 @@ test("a background worker does not run a job that was cancelled before it starte
   assert.equal(readJobFile(repo, jobId).status, "cancelled");
   assert.equal(readState(repo).jobs.find((job) => job.id === jobId).status, "cancelled");
   assert.equal(fs.existsSync(path.join(binDir, "fake-codex-state.json")), false, "Codex must not have been started");
+});
+
+test("status marks a running job failed when its worker is gone or its pid now names another process", async () => {
+  const workspace = makeTempDir();
+  const sleeper = spawnSleeper();
+  const jobs = [
+    trackedJob(workspace, "task-mwzfxc11-dead01", { status: "running", phase: "running", pid: await deadPid(), pidStartedAt: "Thu Jan  1 00:00:00 1970", startedAt: minutesAgo(9) }),
+    trackedJob(workspace, "task-mwzfxc11-reuse1", { status: "running", phase: "running", pid: sleeper, pidStartedAt: "Thu Jan  1 00:00:00 1970", startedAt: minutesAgo(9) })
+  ];
+  writeTrackedJobs(workspace, jobs);
+
+  for (const job of jobs) {
+    const status = companionJson(["status", job.id], { cwd: workspace });
+    assert.equal(status.status, 0, status.stderr);
+    assert.equal(status.payload.job.status, "failed", job.id);
+    assert.match(status.payload.job.errorMessage, /worker exited without finishing/i);
+
+    const entry = readState(workspace).jobs.find((candidate) => candidate.id === job.id);
+    assert.equal(entry.status, "failed");
+    assert.equal(entry.pid, null);
+    assert.match(entry.errorMessage, /worker exited without finishing/i);
+    assert.equal(readJobFile(workspace, job.id).status, "failed");
+    assert.match(fs.readFileSync(job.logFile, "utf8"), /worker exited without finishing/i);
+  }
+});
+
+test("status leaves a job alone while its worker is alive", () => {
+  const workspace = makeTempDir();
+  const sleeper = spawnSleeper();
+  const job = trackedJob(workspace, "task-mwzfxc11-alive1", {
+    status: "running",
+    phase: "running",
+    pid: sleeper,
+    pidStartedAt: JSON.parse(startTimeOf(sleeper)),
+    startedAt: minutesAgo(9)
+  });
+  writeTrackedJobs(workspace, [job]);
+  const stateFile = path.join(stateDirOf(workspace), "state.json");
+  const before = fs.readFileSync(stateFile, "utf8");
+
+  const status = companionJson(["status", job.id], { cwd: workspace });
+  assert.equal(status.payload.job.status, "running");
+  const listing = companionJson(["status"], { cwd: workspace });
+  assert.deepEqual(listing.payload.running.map((candidate) => candidate.id), [job.id]);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), before, "state.json must not be rewritten");
+});
+
+test("status marks a queued job failed when no worker started it within the grace period", async () => {
+  const workspace = makeTempDir();
+  const jobs = [
+    trackedJob(workspace, "task-mwzfxc11-stale1", { status: "queued", phase: "queued", createdAt: minutesAgo(2), updatedAt: minutesAgo(2) }),
+    trackedJob(workspace, "task-mwzfxc11-fresh1", { status: "queued", phase: "queued", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }),
+    trackedJob(workspace, "task-mwzfxc11-qdead1", { status: "queued", phase: "queued", pid: await deadPid(), pidStartedAt: "Thu Jan  1 00:00:00 1970", createdAt: new Date().toISOString() })
+  ];
+  writeTrackedJobs(workspace, jobs);
+
+  const listing = companionJson(["status", "--all"], { cwd: workspace });
+  assert.equal(listing.status, 0, listing.stderr);
+  const statuses = Object.fromEntries(readState(workspace).jobs.map((job) => [job.id, job.status]));
+  assert.deepEqual(statuses, {
+    "task-mwzfxc11-stale1": "failed",
+    "task-mwzfxc11-fresh1": "queued",
+    "task-mwzfxc11-qdead1": "failed"
+  });
+  for (const id of ["task-mwzfxc11-stale1", "task-mwzfxc11-qdead1"]) {
+    assert.match(readState(workspace).jobs.find((job) => job.id === id).errorMessage, /background worker never started/i);
+    assert.equal(readJobFile(workspace, id).status, "failed");
+  }
+
+  // The grace period can be shortened.
+  const shortened = companionJson(["status", "task-mwzfxc11-fresh1"], {
+    cwd: workspace,
+    env: { CODEX_COMPANION_QUEUED_GRACE_MS: "0" }
+  });
+  assert.equal(shortened.payload.job.status, "failed");
+});
+
+test("result returns a job whose worker died instead of calling it still running", async () => {
+  const workspace = makeTempDir();
+  const job = trackedJob(workspace, "task-mwzfxc11-dead02", {
+    status: "running",
+    phase: "running",
+    pid: await deadPid(),
+    pidStartedAt: "Thu Jan  1 00:00:00 1970",
+    startedAt: minutesAgo(9)
+  });
+  writeTrackedJobs(workspace, [job]);
+
+  const result = companion(["result", job.id], { cwd: workspace });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Status: failed/);
+  assert.match(result.stdout, /worker exited without finishing/i);
+});
+
+test("a foreground job whose companion process was killed is marked failed", async () => {
+  const repo = makeRepo();
+  const { env } = fakeCodexEnv("interruptible-slow-task");
+  env.CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS = "1000";
+  const foreground = spawn(process.execPath, [SCRIPT, "task", "investigate the failing test"], {
+    cwd: repo,
+    env: { ...process.env, ...env },
+    stdio: "ignore"
+  });
+  const exited = new Promise((resolve) => foreground.on("close", resolve));
+  const running = await waitFor(() => {
+    try {
+      return readState(repo).jobs.find((job) => job.status === "running" && job.pid === foreground.pid) ?? null;
+    } catch {
+      return null;
+    }
+  });
+  foreground.kill("SIGKILL");
+  await exited;
+
+  const status = companionJson(["status", running.id], { cwd: repo, env });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(status.payload.job.status, "failed");
+  assert.match(status.payload.job.errorMessage, /worker exited without finishing/i);
 });

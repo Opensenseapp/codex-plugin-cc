@@ -10,13 +10,17 @@ import {
   readJobFileIfPresent,
   resolveJobFile,
   updateState,
-  withStateLock
+  withStateLock,
+  writeJobFile
 } from "./state.mjs";
-import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { isRecordedProcessGone } from "./process.mjs";
+import { appendLogLine, nowIso, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
 export const DEFAULT_MAX_PROGRESS_LINES = 4;
+export const QUEUED_GRACE_ENV = "CODEX_COMPANION_QUEUED_GRACE_MS";
+const DEFAULT_QUEUED_GRACE_MS = 60000;
 
 // Lifecycle fields a per-job file may carry newer values for than its state.json entry.
 const STORED_LIFECYCLE_FIELDS = [
@@ -82,8 +86,51 @@ export function overlayStoredJob(entry, stored) {
   return changed ? merged : entry;
 }
 
-function currentJobView(workspaceRoot, entry) {
-  return overlayStoredJob(entry, readJobFileIfPresent(workspaceRoot, entry.id));
+function queuedGraceMs(env = process.env) {
+  const raw = env[QUEUED_GRACE_ENV];
+  const value = raw == null || raw === "" ? NaN : Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_QUEUED_GRACE_MS;
+}
+
+// Why an unfinished job can no longer finish, or null while it still can. A job is
+// only judged by its recorded process: a live one is never touched, and a running
+// entry without a pid (from an older version) is left as it is.
+function assessJobLiveness(job, options) {
+  if (job.status === "queued") {
+    if (job.pid) {
+      return isRecordedProcessGone(job.pid, job.pidStartedAt ?? null)
+        ? `Background worker never started: its process (pid ${job.pid}) exited before it began the job.`
+        : null;
+    }
+    const graceMs = queuedGraceMs(options.env);
+    const queuedAt = timestampOf(job.createdAt ?? job.updatedAt);
+    return Number.isFinite(queuedAt) && Date.now() - queuedAt > graceMs
+      ? `Background worker never started: no worker took the job within ${Math.round(graceMs / 1000)} s of queueing.`
+      : null;
+  }
+  if (job.status === "running" && job.pid) {
+    return isRecordedProcessGone(job.pid, job.pidStartedAt ?? null)
+      ? `Worker exited without finishing: its process (pid ${job.pid}) is gone.`
+      : null;
+  }
+  return null;
+}
+
+function currentJobView(workspaceRoot, entry, options) {
+  const stored = readJobFileIfPresent(workspaceRoot, entry.id);
+  const job = overlayStoredJob(entry, stored);
+  if (!options.reconcile || !isActiveJobStatus(job.status)) {
+    return { job, stored };
+  }
+  const reason = assessJobLiveness(job, options);
+  if (!reason) {
+    return { job, stored };
+  }
+  return {
+    job: { ...job, status: "failed", phase: "failed", pid: null, errorMessage: reason, completedAt: nowIso(), updatedAt: nowIso() },
+    stored,
+    reconciled: reason
+  };
 }
 
 function repairStateEntry(workspaceRoot, job) {
@@ -102,37 +149,61 @@ function repairStateEntry(workspaceRoot, job) {
   });
 }
 
-// An unfinished state.json entry is checked against its job file. When they disagree,
-// the entry is recomputed and repaired under the state lock from what is on disk then.
-function refreshJob(workspaceRoot, entry) {
+function persistJobView(workspaceRoot, view) {
+  if (view.reconciled) {
+    const { job, stored } = view;
+    writeJobFile(workspaceRoot, job.id, {
+      ...(stored ?? job),
+      status: job.status,
+      phase: job.phase,
+      pid: null,
+      errorMessage: job.errorMessage,
+      completedAt: job.completedAt
+    });
+  }
+  repairStateEntry(workspaceRoot, view.job);
+  if (view.reconciled) {
+    appendLogLine(view.job.logFile, `Marked failed: ${view.reconciled}`);
+  }
+}
+
+// An unfinished state.json entry is checked against its job file and, when reconciling,
+// against its recorded process. A change is recomputed under the state lock from what
+// is on disk then, and written back: a worker writes its finished record before it
+// exits and needs the same lock to do so, so a worker found gone here cannot finish later.
+function refreshJob(workspaceRoot, entry, options) {
   if (!isActiveJobStatus(entry.status)) {
     return entry;
   }
-  const view = currentJobView(workspaceRoot, entry);
-  if (view === entry) {
+  const view = currentJobView(workspaceRoot, entry, options);
+  if (view.job === entry) {
     return entry;
   }
   try {
     return withStateLock(workspaceRoot, () => {
       const latest = listJobs(workspaceRoot).find((candidate) => candidate.id === entry.id);
       if (!latest) {
-        return view;
+        return view.job;
       }
-      const next = isActiveJobStatus(latest.status) ? currentJobView(workspaceRoot, latest) : latest;
-      if (next !== latest) {
-        repairStateEntry(workspaceRoot, next);
+      if (!isActiveJobStatus(latest.status)) {
+        return latest;
       }
-      return next;
+      const next = currentJobView(workspaceRoot, latest, options);
+      if (next.job !== latest) {
+        persistJobView(workspaceRoot, next);
+      }
+      return next.job;
     });
   } catch {
     // Reading must still work when the repair cannot be written.
-    return view;
+    return view.job;
   }
 }
 
-// The jobs of a workspace as status, result, cancel and wait should see them.
-export function loadTrackedJobs(workspaceRoot) {
-  return listJobs(workspaceRoot).map((entry) => refreshJob(workspaceRoot, entry));
+// The jobs of a workspace as status, result, cancel and wait should see them. With
+// reconcile, a queued or running job whose worker is gone is marked failed.
+export function loadTrackedJobs(workspaceRoot, options = {}) {
+  return listJobs(workspaceRoot).map((entry) => refreshJob(workspaceRoot, entry, options));
 }
 
 export function sortJobsNewestFirst(jobs) {
@@ -340,7 +411,7 @@ function matchJobReference(jobs, reference, predicate = () => true) {
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(loadTrackedJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(loadTrackedJobs(workspaceRoot, { reconcile: true, env: options.env }), options));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -368,7 +439,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(loadTrackedJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(loadTrackedJobs(workspaceRoot, { reconcile: true, env: options.env }));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
@@ -380,9 +451,9 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-export function resolveResultJob(cwd, reference) {
+export function resolveResultJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const trackedJobs = loadTrackedJobs(workspaceRoot);
+  const trackedJobs = loadTrackedJobs(workspaceRoot, { reconcile: true, env: options.env });
   const jobs = sortJobsNewestFirst(reference ? trackedJobs : filterJobsForCurrentSession(trackedJobs));
 
   if (reference) {
