@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { isSameProcess, terminateProcessTree } from "./lib/process.mjs";
+import { isSameProcess, probeRecordedProcess, terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import { loadBrokerSession, reapBrokerSessions, waitForBrokerEndpoint } from "./lib/broker-lifecycle.mjs";
 import { interruptAppServerTurn } from "./lib/codex.mjs";
@@ -122,8 +122,26 @@ function readJobTurn(workspaceRoot, job) {
   }
   return {
     threadId: stored.threadId ?? job.threadId ?? null,
-    turnId: stored.turnId ?? job.turnId ?? null
+    turnId: stored.turnId ?? job.turnId ?? null,
+    appServer: stored.appServer ?? job.appServer ?? null
   };
+}
+
+// The broker endpoint to interrupt a job's turn on: the broker its turn started on, when
+// the job recorded one and it is still that process; null for a job with its own
+// app-server, which stops with its runner. undefined: the job predates the record, so
+// the session's current broker is used, as before.
+function jobBrokerEndpoint(appServer, deadline) {
+  if (appServer?.transport === "direct") {
+    return null;
+  }
+  if (appServer?.transport === "broker" && appServer.endpoint) {
+    if (appServer.pid && probeRecordedProcess(appServer.pid, appServer.pidStartedAt ?? null, { deadline }) === "gone") {
+      return null;
+    }
+    return appServer.endpoint;
+  }
+  return undefined;
 }
 
 async function cleanupSessionJobs(cwd, sessionId) {
@@ -168,24 +186,29 @@ async function cleanupSessionJobs(cwd, sessionId) {
   const interruptDeadline = Date.now() + INTERRUPT_BUDGET_MS;
   for (const job of runningJobs) {
     const remainingMs = interruptDeadline - Date.now();
-    if (brokerAlive && remainingMs > 0) {
-      const { threadId, turnId } = readJobTurn(workspaceRoot, job);
-      if (threadId && turnId) {
-        try {
-          // Race the interrupt against the remaining budget; an abandoned
-          // attempt is simply left behind (main exits explicitly).
-          await Promise.race([
-            // skipAvailabilityCheck: the endpoint probe above proved the
-            // runtime exists, and the availability check's synchronous spawns
-            // would block the event loop, making this budget race ineffective.
-            interruptAppServerTurn(cwd, { threadId, turnId, skipAvailabilityCheck: true }),
-            new Promise((resolve) => {
-              setTimeout(resolve, remainingMs).unref();
-            })
-          ]);
-        } catch {
-          // Ignore interrupt failures during session shutdown.
-        }
+    const { threadId, turnId, appServer } = readJobTurn(workspaceRoot, job);
+    const recordedEndpoint = jobBrokerEndpoint(appServer, interruptDeadline);
+    const canInterrupt = recordedEndpoint === undefined ? brokerAlive : Boolean(recordedEndpoint);
+    if (canInterrupt && remainingMs > 0 && threadId && turnId) {
+      try {
+        // Race the interrupt against the remaining budget; an abandoned
+        // attempt is simply left behind (main exits explicitly).
+        await Promise.race([
+          // skipAvailabilityCheck: a live broker proves the runtime exists, and
+          // the availability check's synchronous spawns would block the event
+          // loop, making this budget race ineffective.
+          interruptAppServerTurn(cwd, {
+            threadId,
+            turnId,
+            skipAvailabilityCheck: true,
+            ...(recordedEndpoint ? { brokerEndpoint: recordedEndpoint } : {})
+          }),
+          new Promise((resolve) => {
+            setTimeout(resolve, remainingMs).unref();
+          })
+        ]);
+      } catch {
+        // Ignore interrupt failures during session shutdown.
       }
     }
     try {

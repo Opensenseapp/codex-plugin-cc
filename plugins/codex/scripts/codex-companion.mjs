@@ -26,7 +26,7 @@ import { readStdinIfPiped } from "./lib/fs.mjs";
 import { readTaskPrompt } from "./lib/task-prompt.mjs";
 import { resolveOutputFile, writeOutputFile } from "./lib/output-file.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, isSameProcess, readProcessStartTime, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, isSameProcess, probeRecordedProcess, readProcessStartTime, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   findJobInOtherWorkspaces,
@@ -50,6 +50,7 @@ import {
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  overlayStoredJob,
   readStoredJob,
   resolveCancelableJob,
   resolveResultJob,
@@ -1234,6 +1235,30 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+// Interrupt a cancelled job's Codex turn where it runs. A job records the app-server its
+// turn started on: a broker is asked only while it is still the process recorded, since
+// a newer broker (after a login change replaced it) does not know the turn; a job's own
+// app-server stops with its runner. A job from before this was recorded keeps the old
+// behaviour, the broker recorded now.
+async function interruptCancelledTurn(cwd, job) {
+  const threadId = job.threadId ?? null;
+  const turnId = job.turnId ?? null;
+  const appServer = job.appServer ?? null;
+  if (!threadId || !turnId) {
+    return { attempted: false, interrupted: false, detail: "missing threadId or turnId" };
+  }
+  if (appServer?.transport === "direct") {
+    return { attempted: false, interrupted: false, detail: "the turn runs in the job's own app-server, which stops with its runner" };
+  }
+  if (appServer?.transport === "broker" && appServer.endpoint) {
+    if (appServer.pid && probeRecordedProcess(appServer.pid, appServer.pidStartedAt ?? null) === "gone") {
+      return { attempted: false, interrupted: false, detail: "the shared app-server that ran the turn has exited" };
+    }
+    return interruptAppServerTurn(cwd, { threadId, turnId, brokerEndpoint: appServer.endpoint, skipAvailabilityCheck: true });
+  }
+  return interruptAppServerTurn(cwd, { threadId, turnId });
+}
+
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -1243,69 +1268,76 @@ async function handleCancel(argv) {
   const reference = positionals[0] ?? "";
   const cwd = resolveJobWorkspace(resolveCommandCwd(options), reference);
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-  const threadId = existing.threadId ?? job.threadId ?? null;
-  const turnId = existing.turnId ?? job.turnId ?? null;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
-  if (interrupt.attempted) {
-    appendLogLine(
-      job.logFile,
-      interrupt.interrupted
-        ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
-        : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
-    );
-  }
-
-  // Signal the runner only while its pid still names the process that was recorded.
-  if (isSameProcess(job.pid, job.pidStartedAt)) {
-    terminateProcessTree(job.pid);
-  }
-  appendLogLine(job.logFile, "Cancelled by user.");
-
-  const completedAt = nowIso();
-  const nextJob = {
-    ...job,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    completedAt,
-    errorMessage: "Cancelled by user."
-  };
-
-  // Re-read under the state lock: a job that finished while the interrupt was in flight
-  // keeps its result.
-  const finishedMeanwhile = withStateLock(workspaceRoot, () => {
-    const latest = readJobFileIfPresent(workspaceRoot, job.id) ?? existing;
-    if (latest.status === "completed" || latest.status === "failed") {
-      return latest;
+  // The cancel is decided and recorded first, under the state lock, from what is on
+  // disk then, before anything is interrupted or signalled. A reader that then sees the
+  // runner die finds the job cancelled, never failed, and a runner that finishes
+  // meanwhile leaves the cancel in place.
+  const decision = withStateLock(workspaceRoot, () => {
+    const records = readJobRecords(workspaceRoot, job.id);
+    const finished = finishedJobRecord(records);
+    if (finished) {
+      return { finished };
     }
-    writeJobFile(workspaceRoot, job.id, {
-      ...latest,
-      ...nextJob,
-      cancelledAt: completedAt
-    });
-    upsertJob(workspaceRoot, {
-      id: job.id,
+    const current = overlayStoredJob(records.entry ?? job, records.stored);
+    const completedAt = nowIso();
+    const cancelled = {
       status: "cancelled",
       phase: "cancelled",
       pid: null,
       errorMessage: "Cancelled by user.",
-      completedAt
-    });
-    return null;
+      completedAt,
+      cancelledAt: completedAt
+    };
+    writeJobFile(workspaceRoot, job.id, { ...(records.stored ?? current), ...cancelled });
+    if (records.entry) {
+      upsertJob(workspaceRoot, { id: job.id, ...cancelled });
+    } else {
+      const { request: _request, result: _result, rendered: _rendered, ...entry } = { ...(records.stored ?? current), ...cancelled };
+      upsertJob(workspaceRoot, entry);
+    }
+    return { target: current, cancelled };
   });
-  if (finishedMeanwhile) {
-    throw new Error(`Job ${job.id} ${finishedMeanwhile.status} before it could be cancelled.`);
+  if (decision.finished) {
+    throw new Error(`Job ${job.id} is already ${decision.finished.status}; there is nothing to cancel.`);
   }
 
+  // Outside the lock: an interrupt can take seconds, and nothing below changes the record.
+  const target = decision.target;
+  appendLogLine(target.logFile, "Cancelled by user.");
+  const interrupt = await interruptCancelledTurn(cwd, target);
+  if (interrupt.attempted) {
+    appendLogLine(
+      target.logFile,
+      interrupt.interrupted
+        ? `Requested Codex turn interrupt for ${target.turnId} on ${target.threadId}.`
+        : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
+    );
+  }
+
+  // Signal the runner only while its pid still names the process that was recorded. The
+  // cancel is already recorded, so a runner that cannot be signalled is reported, and the
+  // command still succeeds: whatever the runner finishes with, the job stays cancelled.
+  let runnerSignalError = null;
+  try {
+    if (isSameProcess(target.pid, target.pidStartedAt)) {
+      terminateProcessTree(target.pid);
+    }
+  } catch (error) {
+    runnerSignalError = error instanceof Error ? error.message : String(error);
+    appendLogLine(target.logFile, `Could not stop the runner (pid ${target.pid}): ${runnerSignalError}`);
+    process.stderr.write(`Job ${job.id} is cancelled, but its runner (pid ${target.pid}) could not be stopped: ${runnerSignalError}\n`);
+  }
+
+  const nextJob = { ...target, ...decision.cancelled };
   const payload = {
     jobId: job.id,
     status: "cancelled",
     workspaceRoot,
-    title: job.title,
+    title: target.title,
     turnInterruptAttempted: interrupt.attempted,
-    turnInterrupted: interrupt.interrupted
+    turnInterrupted: interrupt.interrupted,
+    ...(runnerSignalError ? { runnerSignalError } : {})
   };
 
   outputCommandResult(payload, renderCancelReport(nextJob), options.json);

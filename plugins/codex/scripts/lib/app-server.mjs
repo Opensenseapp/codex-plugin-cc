@@ -70,6 +70,8 @@ class AppServerClientBase {
     this.transport = "unknown";
     /** @type {string | null} */
     this.brokerNotice = null;
+    /** @type {{ transport: "broker", endpoint: string, pid: number | null, pidStartedAt: string | null } | { transport: "direct" } | null} */
+    this.appServer = null;
 
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
@@ -357,6 +359,8 @@ export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
     let brokerNotice = null;
+    // The broker process behind the endpoint, when a broker record names it.
+    let brokerProcess = null;
     if (!options.disableBroker) {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
       if (!brokerEndpoint && options.reuseExistingBroker) {
@@ -370,12 +374,14 @@ export class CodexAppServerClient {
         const outOfDate = options.avoidStaleBroker && brokerStaleReason(recorded, options.env ?? process.env);
         if (recordedEndpoint && !outOfDate && (await waitForBrokerEndpoint(recordedEndpoint, 150).catch(() => false))) {
           brokerEndpoint = recordedEndpoint;
+          brokerProcess = recorded;
         }
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
         const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
         brokerEndpoint = brokerSession?.endpoint ?? null;
         brokerNotice = brokerSession?.replacedStaleBroker ?? null;
+        brokerProcess = brokerSession;
       }
     }
     const client = brokerEndpoint
@@ -383,6 +389,16 @@ export class CodexAppServerClient {
       : new SpawnedCodexAppServerClient(cwd, options);
     // Why this client got a fresh broker instead of the recorded one, for the job log.
     client.brokerNotice = brokerNotice;
+    // Which app-server runs this client's turns. A job records it, so that cancel can
+    // interrupt the turn where it runs, even after the broker record names a newer one.
+    client.appServer = brokerEndpoint
+      ? {
+          transport: "broker",
+          endpoint: brokerEndpoint,
+          pid: Number.isInteger(brokerProcess?.pid) ? brokerProcess.pid : null,
+          pidStartedAt: brokerProcess?.pidStartedAt ?? null
+        }
+      : { transport: "direct" };
     await client.initialize();
     return client;
   }

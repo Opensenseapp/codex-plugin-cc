@@ -20,9 +20,30 @@ export function nowIso() {
   return new Date().toISOString();
 }
 
+// Where a job's turn runs: { transport: "broker", endpoint, pid, pidStartedAt } for a
+// shared app-server broker, or { transport: "direct" } for the job's own app-server.
+function normalizeAppServer(value) {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  if (value.transport === "direct") {
+    return { transport: "direct" };
+  }
+  if (value.transport === "broker" && typeof value.endpoint === "string" && value.endpoint) {
+    return {
+      transport: "broker",
+      endpoint: value.endpoint,
+      pid: Number.isInteger(value.pid) ? value.pid : null,
+      pidStartedAt: typeof value.pidStartedAt === "string" ? value.pidStartedAt : null
+    };
+  }
+  return null;
+}
+
 function normalizeProgressEvent(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return {
+      appServer: normalizeAppServer(value.appServer),
       message: String(value.message ?? "").trim(),
       phase: typeof value.phase === "string" && value.phase.trim() ? value.phase.trim() : null,
       threadId: typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null,
@@ -34,6 +55,7 @@ function normalizeProgressEvent(value) {
   }
 
   return {
+    appServer: null,
     message: String(value ?? "").trim(),
     phase: null,
     threadId: null,
@@ -82,11 +104,15 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastPhase = null;
   let lastThreadId = null;
   let lastTurnId = null;
+  let lastAppServer = null;
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
     const patch = { id: jobId };
 
+    if (normalized.appServer && JSON.stringify(normalized.appServer) !== lastAppServer) {
+      patch.appServer = normalized.appServer;
+    }
     if (normalized.phase && normalized.phase !== lastPhase) {
       patch.phase = normalized.phase;
     }
@@ -121,6 +147,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     lastPhase = patch.phase ?? lastPhase;
     lastThreadId = patch.threadId ?? lastThreadId;
     lastTurnId = patch.turnId ?? lastTurnId;
+    lastAppServer = patch.appServer ? JSON.stringify(patch.appServer) : lastAppServer;
   };
 }
 

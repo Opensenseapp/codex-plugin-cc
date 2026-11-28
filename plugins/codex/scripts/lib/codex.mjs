@@ -227,6 +227,10 @@ function emitBrokerNotice(client, onProgress) {
   if (client.brokerNotice) {
     emitProgress(onProgress, `Started a fresh shared Codex app-server: ${client.brokerNotice}`);
   }
+  // No log line: this only tells the job which app-server its turn runs on.
+  if (onProgress && client.appServer) {
+    onProgress({ message: "", appServer: client.appServer });
+  }
 }
 
 function emitLogEvent(onProgress, options = {}) {
@@ -1120,7 +1124,9 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId, skipAvailabilityCheck = false }) {
+// Interrupt a turn. With brokerEndpoint, only that broker is asked: a turn lives in the
+// app-server that started it, and another broker does not know it.
+export async function interruptAppServerTurn(cwd, { threadId, turnId, skipAvailabilityCheck = false, brokerEndpoint = null }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -1148,7 +1154,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, skipAvaila
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await CodexAppServerClient.connect(cwd, brokerEndpoint ? { brokerEndpoint } : { reuseExistingBroker: true });
     await client.request("turn/interrupt", { threadId, turnId });
     return {
       attempted: true,

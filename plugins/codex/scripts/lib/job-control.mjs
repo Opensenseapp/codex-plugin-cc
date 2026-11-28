@@ -32,6 +32,7 @@ const STORED_LIFECYCLE_FIELDS = [
   "pidStartedAt",
   "launcherPid",
   "launcherPidStartedAt",
+  "appServer",
   "threadId",
   "turnId",
   "startedAt",
