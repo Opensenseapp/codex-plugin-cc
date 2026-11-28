@@ -385,7 +385,14 @@ export function renderStatusReport(report) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderJobStatusReport(job) {
+function formatWaitDuration(ms) {
+  const totalSeconds = Math.round(Math.max(0, ms) / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
+}
+
+export function renderJobStatusReport(job, options = {}) {
   const lines = ["# Codex Job Status", ""];
   pushJobDetails(lines, job, {
     showElapsed: job.status === "queued" || job.status === "running",
@@ -395,6 +402,15 @@ export function renderJobStatusReport(job) {
     showResultHint: true,
     showReviewHint: true
   });
+  const wait = options.wait;
+  if (wait?.waitOutcome === "timeout") {
+    lines.push("", `Wait: timed out after ${formatWaitDuration(wait.timeoutMs)}; the job is still ${job.status}. Run the same command again to keep waiting.`);
+  } else if (wait?.waitOutcome === "stalled") {
+    lines.push(
+      "",
+      `Wait: stalled. The job log has not grown for ${formatWaitDuration(wait.logIdleMs ?? wait.stallMs)}. The job was not changed: check its log, keep waiting, or cancel it.`
+    );
+  }
   return `${lines.join("\n").trimEnd()}\n`;
 }
 

@@ -30,6 +30,7 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
+  isActiveJobStatus,
   isFullJobId,
   isTerminalJobStatus,
   listJobs,
@@ -75,6 +76,9 @@ const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
+const DEFAULT_STATUS_STALL_MS = 600000;
+// How `status <job-id> --wait` ends, and the exit code for each outcome.
+const WAIT_EXIT_CODES = { completed: 0, failed: 1, cancelled: 1, timeout: 2, stalled: 3 };
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
@@ -88,9 +92,20 @@ function printUsage() {
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
-      "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
-      "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
+      "  node scripts/codex-companion.mjs status [job-id] [--all] [--json] [--cwd <dir>]",
+      "  node scripts/codex-companion.mjs status <job-id> --wait [--timeout-ms <ms>] [--poll-interval-ms <ms>] [--stall-ms <ms>] [--json] [--cwd <dir>]",
+      "  node scripts/codex-companion.mjs result [job-id] [--json] [--cwd <dir>]",
+      "  node scripts/codex-companion.mjs cancel [job-id] [--json] [--cwd <dir>]",
+      "",
+      "Jobs belong to the workspace (git checkout or worktree) they were started in; --cwd <dir> picks",
+      "another workspace than the current directory's.",
+      "",
+      "status <job-id> --wait waits for one job to finish; use it instead of a polling loop. It checks",
+      "every --poll-interval-ms (default 2000) and gives up after --timeout-ms (default 240000). A job",
+      "whose worker has died counts as failed at once. It stops early, without changing the job, when",
+      "the job's log has not grown for --stall-ms (default 600000; 0 turns this off). With --json the",
+      "snapshot carries waitOutcome: completed, failed, cancelled, timeout or stalled.",
+      "Exit codes: 0 completed; 1 failed, cancelled or an error; 2 timed out, still running; 3 stalled."
     ].join("\n")
   );
 }
@@ -295,10 +310,6 @@ function renderStatusPayload(report, asJson) {
   return asJson ? report : renderStatusReport(report);
 }
 
-function isActiveJobStatus(status) {
-  return status === "queued" || status === "running";
-}
-
 function getCurrentClaudeSessionId() {
   return process.env[SESSION_ID_ENV] ?? null;
 }
@@ -323,21 +334,72 @@ function findLatestResumableTaskJob(jobs) {
   );
 }
 
+function parseWaitMs(value, fallback, name) {
+  if (value == null || value === "") {
+    return fallback;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a number of milliseconds, got "${value}".`);
+  }
+  return parsed;
+}
+
+// When the job last showed signs of work: its log's last write, else its last update.
+function lastJobActivityMs(job) {
+  if (job.logFile) {
+    try {
+      return fs.statSync(job.logFile).mtimeMs;
+    } catch {
+      // No log yet.
+    }
+  }
+  const updated = Date.parse(job.updatedAt ?? job.startedAt ?? job.createdAt ?? "");
+  return Number.isFinite(updated) ? updated : null;
+}
+
+function finishedWaitOutcome(status) {
+  return status === "completed" || status === "cancelled" ? status : "failed";
+}
+
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
   const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
+  const stallMs = parseWaitMs(options.stallMs, DEFAULT_STATUS_STALL_MS, "--stall-ms");
   const deadline = Date.now() + timeoutMs;
+  // Each snapshot overlays the job file and checks the worker, so a job whose worker
+  // died is already failed here.
   let snapshot = buildSingleJobSnapshot(cwd, reference);
+  let waitOutcome;
+  let logIdleMs = null;
 
-  while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
+  for (;;) {
+    const { job } = snapshot;
+    if (!isActiveJobStatus(job.status)) {
+      waitOutcome = finishedWaitOutcome(job.status);
+      break;
+    }
+    const lastActivity = lastJobActivityMs(job);
+    logIdleMs = lastActivity == null ? null : Math.max(0, Date.now() - lastActivity);
+    if (stallMs > 0 && logIdleMs != null && logIdleMs >= stallMs) {
+      waitOutcome = "stalled";
+      break;
+    }
+    if (Date.now() >= deadline) {
+      waitOutcome = "timeout";
+      break;
+    }
     await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
-    snapshot = buildSingleJobSnapshot(cwd, reference);
+    snapshot = buildSingleJobSnapshot(cwd, job.id);
   }
 
   return {
     ...snapshot,
-    waitTimedOut: isActiveJobStatus(snapshot.job.status),
-    timeoutMs
+    waitOutcome,
+    waitTimedOut: waitOutcome === "timeout",
+    timeoutMs,
+    stallMs,
+    ...(waitOutcome === "stalled" ? { logIdleMs } : {})
   };
 }
 
@@ -992,20 +1054,25 @@ async function handleTaskWorker(argv) {
 
 async function handleStatus(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "timeout-ms", "poll-interval-ms"],
+    valueOptions: ["cwd", "timeout-ms", "poll-interval-ms", "stall-ms"],
     booleanOptions: ["json", "all", "wait"]
   });
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   if (reference) {
-    const snapshot = options.wait
-      ? await waitForSingleJobSnapshot(cwd, reference, {
-          timeoutMs: options["timeout-ms"],
-          pollIntervalMs: options["poll-interval-ms"]
-        })
-      : buildSingleJobSnapshot(cwd, reference);
-    outputCommandResult(snapshot, renderJobStatusReport(snapshot.job), options.json);
+    if (!options.wait) {
+      const snapshot = buildSingleJobSnapshot(cwd, reference);
+      outputCommandResult(snapshot, renderJobStatusReport(snapshot.job), options.json);
+      return;
+    }
+    const snapshot = await waitForSingleJobSnapshot(cwd, reference, {
+      timeoutMs: options["timeout-ms"],
+      pollIntervalMs: options["poll-interval-ms"],
+      stallMs: options["stall-ms"]
+    });
+    outputCommandResult(snapshot, renderJobStatusReport(snapshot.job, { wait: snapshot }), options.json);
+    process.exitCode = WAIT_EXIT_CODES[snapshot.waitOutcome] ?? 1;
     return;
   }
 

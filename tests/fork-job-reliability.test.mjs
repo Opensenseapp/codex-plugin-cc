@@ -613,3 +613,93 @@ test("a foreground job whose companion process was killed is marked failed", asy
   assert.equal(status.payload.job.status, "failed");
   assert.match(status.payload.job.errorMessage, /worker exited without finishing/i);
 });
+
+test("status --wait returns at once, with exit code 1, for a job whose worker is gone", async () => {
+  const workspace = makeTempDir();
+  const job = trackedJob(workspace, "task-mwzfxc11-wdead1", {
+    status: "running",
+    phase: "running",
+    pid: await deadPid(),
+    pidStartedAt: "Thu Jan  1 00:00:00 1970",
+    startedAt: minutesAgo(9)
+  });
+  writeTrackedJobs(workspace, [job]);
+
+  const started = Date.now();
+  const waited = companionJson(["status", job.id, "--wait", "--timeout-ms", "4000"], { cwd: workspace });
+  assert.ok(Date.now() - started < 3500, "the wait must end as soon as the job is known to have failed");
+  assert.equal(waited.status, 1, waited.stderr);
+  assert.equal(waited.payload.waitOutcome, "failed");
+  assert.equal(waited.payload.job.status, "failed");
+});
+
+test("status --wait reports a job whose log has not grown for --stall-ms as stalled, without changing it", () => {
+  const workspace = makeTempDir();
+  const sleeper = spawnSleeper();
+  const job = trackedJob(workspace, "task-mwzfxc11-stall1", {
+    status: "running",
+    phase: "verifying",
+    pid: sleeper,
+    pidStartedAt: JSON.parse(startTimeOf(sleeper)),
+    startedAt: minutesAgo(30)
+  });
+  writeTrackedJobs(workspace, [job]);
+  const longAgo = new Date(Date.now() - 20 * 60000);
+  fs.utimesSync(job.logFile, longAgo, longAgo);
+  const stateFile = path.join(stateDirOf(workspace), "state.json");
+  const before = fs.readFileSync(stateFile, "utf8");
+
+  const waited = companionJson(["status", job.id, "--wait", "--stall-ms", "1000", "--timeout-ms", "4000"], { cwd: workspace });
+  assert.equal(waited.status, 3, waited.stderr);
+  assert.equal(waited.payload.waitOutcome, "stalled");
+  assert.equal(waited.payload.job.status, "running");
+  assert.equal(fs.readFileSync(stateFile, "utf8"), before, "a stalled job must not be changed");
+
+  const text = companion(["status", job.id, "--wait", "--stall-ms", "1000", "--timeout-ms", "4000"], { cwd: workspace });
+  assert.equal(text.status, 3);
+  assert.match(text.stdout, /stalled/i);
+});
+
+test("status --wait reports a timeout with exit code 2 while a live job has a fresh log", () => {
+  const workspace = makeTempDir();
+  const sleeper = spawnSleeper();
+  const job = trackedJob(workspace, "task-mwzfxc11-tmout1", {
+    status: "running",
+    phase: "running",
+    pid: sleeper,
+    pidStartedAt: JSON.parse(startTimeOf(sleeper)),
+    startedAt: minutesAgo(1)
+  });
+  writeTrackedJobs(workspace, [job]);
+
+  const waited = companionJson(["status", job.id, "--wait", "--timeout-ms", "300", "--poll-interval-ms", "100"], { cwd: workspace });
+  assert.equal(waited.status, 2, waited.stderr);
+  assert.equal(waited.payload.waitOutcome, "timeout");
+  assert.equal(waited.payload.waitTimedOut, true);
+  assert.equal(waited.payload.job.status, "running");
+});
+
+test("status --wait exits 0 for a completed job and 1 for a cancelled one", () => {
+  const workspace = makeTempDir();
+  writeTrackedJobs(workspace, [
+    trackedJob(workspace, "task-mwzfxc11-done01", { status: "completed", phase: "done", completedAt: minutesAgo(1) }),
+    trackedJob(workspace, "task-mwzfxc11-cncl02", { status: "cancelled", phase: "cancelled", completedAt: minutesAgo(1) })
+  ]);
+
+  const completed = companionJson(["status", "task-mwzfxc11-done01", "--wait"], { cwd: workspace });
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.equal(completed.payload.waitOutcome, "completed");
+  const cancelled = companionJson(["status", "task-mwzfxc11-cncl02", "--wait"], { cwd: workspace });
+  assert.equal(cancelled.status, 1, cancelled.stderr);
+  assert.equal(cancelled.payload.waitOutcome, "cancelled");
+});
+
+test("--help documents waiting on a job and --cwd", () => {
+  const help = companion(["--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  for (const flag of ["--wait", "--timeout-ms", "--poll-interval-ms", "--stall-ms", "--cwd", "waitOutcome"]) {
+    assert.ok(help.stdout.includes(flag), `--help should mention ${flag}`);
+  }
+  assert.match(help.stdout, /status <job-id> --wait/);
+  assert.match(help.stdout, /result \[job-id\] .*--cwd/);
+});

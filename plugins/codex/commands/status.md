@@ -1,6 +1,6 @@
 ---
 description: Show active and recent Codex jobs for this repository, including review-gate status
-argument-hint: '[job-id] [--wait] [--timeout-ms <ms>] [--all]'
+argument-hint: '[job-id] [--wait] [--timeout-ms <ms>] [--stall-ms <ms>] [--all] [--cwd <dir>]'
 disable-model-invocation: true
 allowed-tools: Bash(node:*)
 ---
@@ -15,3 +15,5 @@ If the user did not pass a job ID:
 If the user did pass a job ID:
 - Present the full command output to the user.
 - Do not summarize or condense it.
+
+With `--wait` the command waits for that job to finish (at most `--timeout-ms`, default 4 minutes) and exits 0 when it completed, 1 when it failed or was cancelled, 2 when the wait timed out with the job still running, and 3 when the job's log has not grown for `--stall-ms` (default 10 minutes). A stalled job is left as it is.

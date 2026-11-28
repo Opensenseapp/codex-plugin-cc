@@ -55,3 +55,12 @@ Safety rules:
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
 - Return the stdout of the `task` command exactly as-is.
 - If the Bash call fails or Codex cannot be invoked, return nothing.
+
+Waiting on a background job (for Claude-side callers, never the rescue subagent):
+- Use `status <job-id> --wait` instead of a hand-written polling loop:
+  `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" status <job-id> --wait --timeout-ms 540000 --json`, on a Bash call with `timeout: 600000`.
+- It ends as soon as the job finishes. A job whose worker has died counts as failed straight away.
+- `--timeout-ms` (default 240000) bounds the wait. `--poll-interval-ms` (default 2000) sets how often it checks. `--stall-ms` (default 600000; `0` turns it off) stops the wait, without changing the job, when the job's log has not grown for that long.
+- Exit codes: 0 completed; 1 failed, cancelled, or an error such as an unknown job; 2 timed out with the job still running (run it again to keep waiting); 3 stalled. With `--json` the snapshot has `waitOutcome`: `completed`, `failed`, `cancelled`, `timeout` or `stalled`.
+- Jobs belong to the workspace (checkout or worktree) they started in. Pass `--cwd <dir>` to `status` or `result` to read another workspace.
+- Fetch the output afterwards with `result <job-id>`.

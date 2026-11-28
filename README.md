@@ -202,6 +202,7 @@ Examples:
 ```bash
 /codex:status
 /codex:status task-abc123
+/codex:status task-abc123 --wait --timeout-ms 600000
 ```
 
 Use it to:
@@ -209,6 +210,9 @@ Use it to:
 - check progress on background work
 - see the latest completed job
 - confirm whether a task is still running
+- wait for one job to finish with `--wait`, instead of polling
+
+`--wait` ends as soon as the job finishes, including a job whose worker has died, which is reported as failed. It gives up after `--timeout-ms` (default 4 minutes) and stops early, without touching the job, when the job's log has not grown for `--stall-ms` (default 10 minutes; `0` turns this off). The exit code says how it ended: 0 completed, 1 failed or cancelled, 2 timed out with the job still running, 3 stalled. With `--json` the same outcome is in `waitOutcome`.
 
 ### `/codex:result`
 

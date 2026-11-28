@@ -1582,11 +1582,13 @@ test("status --wait times out cleanly when a job is still active", () => {
     cwd: workspace
   });
 
-  assert.equal(result.status, 0, result.stderr);
+  // The fork exits 2 when a wait times out with the job still running.
+  assert.equal(result.status, 2, result.stderr);
   const payload = JSON.parse(result.stdout);
   assert.equal(payload.job.id, "task-live");
   assert.equal(payload.job.status, "running");
   assert.equal(payload.waitTimedOut, true);
+  assert.equal(payload.waitOutcome, "timeout");
 });
 
 test("result returns the stored output for the latest finished job by default", () => {
