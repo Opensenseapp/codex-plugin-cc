@@ -55,6 +55,7 @@ export interface CodexAppServerClientOptions {
   disableBroker?: boolean;
   detached?: boolean;
   reuseExistingBroker?: boolean;
+  avoidStaleBroker?: boolean;
 }
 
 export interface AppServerMethodMap {

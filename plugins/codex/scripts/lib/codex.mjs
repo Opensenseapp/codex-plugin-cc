@@ -37,13 +37,14 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { isPidAlive, loadBrokerSession } from "./broker-lifecycle.mjs";
+import { isPidAlive, loadBrokerSession, markBrokerSessionStale } from "./broker-lifecycle.mjs";
+import { resolveCodexHome } from "./codex-home.mjs";
+import { classifyCodexError } from "./error-hints.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -220,6 +221,12 @@ function emitProgress(onProgress, message, phase = null, extra = {}) {
     return;
   }
   onProgress({ message, phase, ...extra });
+}
+
+function emitBrokerNotice(client, onProgress) {
+  if (client.brokerNotice) {
+    emitProgress(onProgress, `Started a fresh shared Codex app-server: ${client.brokerNotice}`);
+  }
 }
 
 function emitLogEvent(onProgress, options = {}) {
@@ -702,6 +709,18 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   }
 }
 
+// A shared broker whose turn failed because its login is out of date must not take the
+// next job: mark its record, and the next job starts a fresh broker (it stops nobody).
+async function noteStaleBrokerLogin(cwd, client, texts) {
+  if (client?.transport !== "broker" || !client.endpoint) {
+    return;
+  }
+  if (classifyCodexError(texts)?.kind !== "stale-login") {
+    return;
+  }
+  await markBrokerSessionStale(cwd, client.endpoint, "A turn failed because the shared app-server's login is out of date.").catch(() => {});
+}
+
 async function withAppServer(cwd, fn) {
   let client = null;
   let connectFailed = false;
@@ -713,9 +732,13 @@ async function withAppServer(cwd, fn) {
       throw error;
     }
     const result = await fn(client);
+    if (result?.status !== 0) {
+      await noteStaleBrokerLogin(cwd, client, [...(result?.errorMessages ?? []), result?.error?.message, result?.stderr]);
+    }
     await client.close();
     return result;
   } catch (error) {
+    await noteStaleBrokerLogin(cwd, client, [error?.message]);
     // connect() itself throwing means fn never ran, so a direct retry is
     // always safe regardless of the error's shape; this covers racing a
     // broker's idle self-shutdown at every phase (socket gone: ENOENT or
@@ -753,10 +776,6 @@ async function withDirectAppServer(cwd, fn) {
   } finally {
     await client.close();
   }
-}
-
-function resolveCodexHome() {
-  return path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
 }
 
 function sourceContentSha256(sourcePath) {
@@ -1084,7 +1103,8 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   try {
     client = await CodexAppServerClient.connect(cwd, {
       env: options.env,
-      reuseExistingBroker: true
+      reuseExistingBroker: true,
+      avoidStaleBroker: true
     });
     return await getCodexAuthStatusFromClient(client, cwd);
   } catch (error) {
@@ -1155,6 +1175,7 @@ export async function runAppServerReview(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    emitBrokerNotice(client, options.onProgress);
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
     const thread = await startThread(client, cwd, {
       model: options.model,
@@ -1249,6 +1270,7 @@ export async function runAppServerTurn(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    emitBrokerNotice(client, options.onProgress);
     let threadId;
 
     if (options.resumeThreadId) {

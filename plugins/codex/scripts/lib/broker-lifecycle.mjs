@@ -6,6 +6,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { resolveCodexAuthFile } from "./codex-home.mjs";
 import { readProcessStartTime } from "./process.mjs";
 import { writeFileAtomic } from "./fs.mjs";
 import { ensureStateDir, resolveStateDir } from "./state.mjs";
@@ -252,18 +253,80 @@ export async function ensureBrokerSession(cwd, options = {}) {
   return withBrokerLock(cwd, () => ensureBrokerSessionLocked(cwd, options));
 }
 
+function brokerStartedAtMs(session) {
+  const startedAt = Date.parse(session?.startedAt ?? "");
+  if (Number.isFinite(startedAt)) {
+    return startedAt;
+  }
+  // A record from before startedAt was kept: ps's start time, to the second.
+  const pidStartedAt = Date.parse(session?.pidStartedAt ?? "");
+  return Number.isFinite(pidStartedAt) ? pidStartedAt : null;
+}
+
+// Why a recorded broker must not take new work because of its login, or null. Its
+// app-server read Codex's login when it started and keeps those tokens; once
+// `codex login` has run again (or another account signed in), refreshing them fails
+// with "Your access token could not be refreshed ...". So a broker that started before
+// the latest change to Codex's auth file is out of date, as is one whose turn already
+// failed that way (markBrokerSessionStale). A token refresh that rewrites the file
+// also counts; the cost is one fresh broker. Without the file (a keyring login) or a
+// start time, nothing can be told and the broker stays usable.
+export function brokerStaleReason(session, env = process.env) {
+  if (!session) {
+    return null;
+  }
+  if (session.staleReason) {
+    return String(session.staleReason);
+  }
+  const startedAtMs = brokerStartedAtMs(session);
+  if (startedAtMs == null) {
+    return null;
+  }
+  const authFile = resolveCodexAuthFile(env);
+  let authChangedMs;
+  try {
+    authChangedMs = fs.statSync(authFile).mtimeMs;
+  } catch {
+    return null;
+  }
+  return authChangedMs > startedAtMs ? `Codex's login (${authFile}) changed after the shared app-server started.` : null;
+}
+
+// Record that a broker's login is out of date, so the next job starts a fresh one. Only
+// the record that still names this broker's endpoint is changed.
+export async function markBrokerSessionStale(cwd, endpoint, reason) {
+  if (!endpoint) {
+    return false;
+  }
+  return withBrokerLock(cwd, () => {
+    const session = loadBrokerSession(cwd);
+    if (!session || session.endpoint !== endpoint || session.staleReason) {
+      return false;
+    }
+    saveBrokerSession(cwd, { ...session, staleReason: String(reason), staleAt: new Date().toISOString() });
+    return true;
+  });
+}
+
 async function ensureBrokerSessionLocked(cwd, options = {}) {
   const existing = loadBrokerSession(cwd);
-  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
+  const staleReason = brokerStaleReason(existing, options.env ?? process.env);
+  if (existing && !staleReason && (await isBrokerEndpointReady(existing.endpoint))) {
     return existing;
   }
 
-  if (existing && isRecordedBrokerAlive(existing)) {
+  if (existing && !staleReason && isRecordedBrokerAlive(existing)) {
     // Alive but slow to answer: it is busy, not dead. Reuse it.
     return existing;
   }
 
-  if (existing) {
+  if (existing && staleReason && isBrokerProcessAlive(existing.pid)) {
+    // An out-of-date login is no reason to stop a broker: it may still be running a turn
+    // for another job. Only its record goes. Nothing new connects to it after that, so
+    // it exits by itself once idle and removes its own directory; its shutdown clears
+    // only a record that still names it, never the one written below.
+    clearBrokerSession(cwd);
+  } else if (existing) {
     teardownBrokerSession({
       endpoint: existing.endpoint ?? null,
       pidFile: existing.pidFile ?? null,
@@ -283,6 +346,9 @@ async function ensureBrokerSessionLocked(cwd, options = {}) {
     options.scriptPath ??
     fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
 
+  // Taken before the spawn: a login written after this moment is newer than whatever
+  // the broker's app-server reads.
+  const startedAt = new Date().toISOString();
   const child = spawnBrokerProcess({
     scriptPath,
     cwd,
@@ -311,10 +377,11 @@ async function ensureBrokerSessionLocked(cwd, options = {}) {
     logFile,
     sessionDir,
     pid: child.pid ?? null,
-    pidStartedAt: child.pid ? readProcessStartTime(child.pid) : null
+    pidStartedAt: child.pid ? readProcessStartTime(child.pid) : null,
+    startedAt
   };
   saveBrokerSession(cwd, session);
-  return session;
+  return staleReason ? { ...session, replacedStaleBroker: staleReason } : session;
 }
 
 // Teardown takes its paths from broker.json, so it deletes only inside a broker
