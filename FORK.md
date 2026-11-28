@@ -70,6 +70,14 @@ This file records every upstream PR we considered and what we decided.
 - **The stop review gate is capped at 3 consecutive rounds by default.** Set `CODEX_REVIEW_GATE_MAX_ROUNDS`, or `0` for no cap.
 - **No default turn deadline.** #376 added a 10-minute default and a 110 s cap for foreground runs, which would cut off long background tasks. A deadline now applies only with `--turn-timeout-ms` or `CODEX_TURN_TIMEOUT_MS`, and when it fires the turn is interrupted. #376's "fail when the app-server exits" stays.
 - **Job runners are signalled only while their recorded start time matches.** `terminateProcessTree` refuses pid 0 and 1, and every `ps` call runs with `LC_ALL=C`, so process identities compare correctly under any locale.
+- **Job tracking you can trust** (unreleased). From a week of real use: jobs stuck in "queued", a finished job shown as running for 7 hours, hand-written polling loops, and "No job found" from another checkout.
+  - A background job's record is written before its worker is spawned. The worker waits briefly for it and records any failure to start as failed. The launcher adds the worker's pid only while the job is still queued without one, so it never overwrites the worker's own record.
+  - `state.json` updates hold a lock file beside it (`state.lock`), recovered when its holder is gone or its pid is reused. Job files and their `state.json` entries change together under it.
+  - Readers prefer a job file that is further along than its `state.json` entry, and repair the entry.
+  - status, result and `status --wait` mark a job failed when its recorded worker is gone (or, queued with no pid, after `CODEX_COMPANION_QUEUED_GRACE_MS`, 60 s by default).
+  - `status <job-id> --wait` reports `waitOutcome` and exits 0 completed, 1 failed or cancelled, 2 timed out, 3 stalled (`--stall-ms`, default 10 minutes).
+  - A full job id is found in any workspace's state.
+  - Test helpers clear the caller's Claude session variables and use a temporary `CLAUDE_PLUGIN_DATA`.
 
 ## Considered and not taken
 

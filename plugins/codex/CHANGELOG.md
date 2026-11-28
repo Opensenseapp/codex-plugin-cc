@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (Opensense fork)
+
+Job tracking fixes, from a week of real use (188 jobs).
+
+- **No launch race.** A background job's record, with its request, is written before its worker starts. The worker waits up to 5 seconds for it, does not run a job cancelled before it started, and records any failure to start as failed in the job file, `state.json` and the log. The launcher adds the worker's pid only while the job is still queued without one.
+- **No lost updates.** `state.json` updates are serialized by a lock file beside it. A lock whose holder is gone, or whose pid now names another process, is recovered; a live holder is waited for, for at most 10 seconds. A job file and its `state.json` entry change together under that lock, so a progress update or a finishing runner never undoes a cancel.
+- **The job file wins.** status, result, cancel and `status --wait` take a job's lifecycle from its `jobs/<id>.json` when that is further along than its `state.json` entry, and repair the entry. A finished job is never shown as running again.
+- **Dead workers.** A queued job whose worker is gone, or that no worker took within 60 seconds (`CODEX_COMPANION_QUEUED_GRACE_MS`), fails with "Background worker never started". A running job whose pid is gone or reused, foreground runs included, fails with "Worker exited without finishing". Live processes are never touched.
+- **A real waiter.** `status <job-id> --wait` ends as soon as the job finishes, stops with `stalled` (leaving the job alone) when its log has not grown for `--stall-ms` (default 10 minutes), and reports `waitOutcome` in `--json`. Exit codes: 0 completed, 1 failed or cancelled, 2 timed out, 3 stalled. A timeout used to exit 0. `--help`, the status and result commands, the README and the runtime skill document it, and `--cwd`.
+- **Jobs from other checkouts.** status, result and cancel given a full job id also find it in another workspace's state, and otherwise say "No job <id> in any Codex workspace".
+- **Tests.** They no longer inherit the caller's Claude session variables or plugin data folder, so `npm test` passes inside a Claude Code session and leaves the live plugin's state alone.
+- **Changed files:**
+  - `scripts/codex-companion.mjs` and `scripts/session-lifecycle-hook.mjs`;
+  - `scripts/lib/` `job-control.mjs`, `process.mjs`, `render.mjs`, `state.mjs` and `tracked-jobs.mjs`;
+  - `commands/status.md`, `commands/result.md` and `skills/codex-cli-runtime/SKILL.md`.
+
 ## 1.1.0 (Opensense fork)
 
 First release of the Opensense-maintained fork, based on upstream v1.0.6 (`db52e28`). See FORK.md for every upstream PR merged or declined, with review notes.
