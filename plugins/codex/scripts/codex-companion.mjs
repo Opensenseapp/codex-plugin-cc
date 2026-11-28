@@ -28,14 +28,17 @@ import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "
 import { binaryAvailable, isSameProcess, readProcessStartTime, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
+  findJobInOtherWorkspaces,
   generateJobId,
   getConfig,
   isActiveJobStatus,
   isFullJobId,
   isTerminalJobStatus,
   listJobs,
+  pinWorkspaceStateDir,
   readJobFileIfPresent,
   resolveJobLogFile,
+  resolveStateDir,
   setConfig,
   upsertJob,
   withStateLock,
@@ -98,7 +101,8 @@ function printUsage() {
       "  node scripts/codex-companion.mjs cancel [job-id] [--json] [--cwd <dir>]",
       "",
       "Jobs belong to the workspace (git checkout or worktree) they were started in; --cwd <dir> picks",
-      "another workspace than the current directory's.",
+      "another workspace than the current directory's. status, result and cancel given a full job id",
+      "(such as task-mwzfxc11-a1b2c3) also find it in any other workspace, and say so on stderr.",
       "",
       "status <job-id> --wait waits for one job to finish; use it instead of a polling loop. It checks",
       "every --poll-interval-ms (default 2000) and gives up after --timeout-ms (default 240000). A job",
@@ -401,6 +405,30 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
     stallMs,
     ...(waitOutcome === "stalled" ? { logIdleMs } : {})
   };
+}
+
+// A full job id that is not in this workspace is looked up in the other workspaces'
+// state, and the command then runs against the workspace it belongs to. Without a job
+// id, or with a partial one, only the current workspace is used, as before.
+function resolveJobWorkspace(cwd, reference) {
+  if (!isFullJobId(reference)) {
+    return cwd;
+  }
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  if (listJobs(workspaceRoot).some((job) => job.id === reference)) {
+    return cwd;
+  }
+  const found = findJobInOtherWorkspaces(reference, { excludeStateDir: resolveStateDir(workspaceRoot) });
+  if (!found) {
+    throw new Error(`No job ${reference} in any Codex workspace.`);
+  }
+  const target = found.workspaceRoot ?? found.stateDir;
+  if (resolveStateDir(target) !== found.stateDir) {
+    // The workspace was moved or removed, so its path no longer leads to its state.
+    pinWorkspaceStateDir(target, found.stateDir);
+  }
+  process.stderr.write(`Job ${reference} belongs to another workspace: ${target}\n`);
+  return target;
 }
 
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {
@@ -1058,8 +1086,8 @@ async function handleStatus(argv) {
     booleanOptions: ["json", "all", "wait"]
   });
 
-  const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
+  const cwd = resolveJobWorkspace(resolveCommandCwd(options), reference);
   if (reference) {
     if (!options.wait) {
       const snapshot = buildSingleJobSnapshot(cwd, reference);
@@ -1090,13 +1118,14 @@ function handleResult(argv) {
     booleanOptions: ["json"]
   });
 
-  const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
+  const cwd = resolveJobWorkspace(resolveCommandCwd(options), reference);
   const { workspaceRoot, job } = resolveResultJob(cwd, reference);
   const storedJob = readStoredJob(workspaceRoot, job.id);
   const payload = {
     job,
-    storedJob
+    storedJob,
+    workspaceRoot
   };
 
   outputCommandResult(payload, renderStoredJobResult(job, storedJob), options.json);
@@ -1143,8 +1172,8 @@ async function handleCancel(argv) {
     booleanOptions: ["json"]
   });
 
-  const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
+  const cwd = resolveJobWorkspace(resolveCommandCwd(options), reference);
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
   const existing = readStoredJob(workspaceRoot, job.id) ?? {};
   const threadId = existing.threadId ?? job.threadId ?? null;
@@ -1205,6 +1234,7 @@ async function handleCancel(argv) {
   const payload = {
     jobId: job.id,
     status: "cancelled",
+    workspaceRoot,
     title: job.title,
     turnInterruptAttempted: interrupt.attempted,
     turnInterrupted: interrupt.interrupted

@@ -212,6 +212,8 @@ Use it to:
 - confirm whether a task is still running
 - wait for one job to finish with `--wait`, instead of polling
 
+Jobs are kept per repository checkout or worktree. Given a full job id, `/codex:status`, `/codex:result` and `/codex:cancel` also find a job started in another checkout or worktree.
+
 `--wait` ends as soon as the job finishes, including a job whose worker has died, which is reported as failed. It gives up after `--timeout-ms` (default 4 minutes) and stops early, without touching the job, when the job's log has not grown for `--stall-ms` (default 10 minutes; `0` turns this off). The exit code says how it ended: 0 completed, 1 failed or cancelled, 2 timed out with the job still running, 3 stalled. With `--json` the same outcome is in `waitOutcome`.
 
 ### `/codex:result`

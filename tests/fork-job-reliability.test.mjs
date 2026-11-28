@@ -703,3 +703,89 @@ test("--help documents waiting on a job and --cwd", () => {
   assert.match(help.stdout, /status <job-id> --wait/);
   assert.match(help.stdout, /result \[job-id\] .*--cwd/);
 });
+
+test("status, result and cancel find a job by its full id in another workspace", () => {
+  const here = makeTempDir();
+  const there = makeTempDir();
+  const sleeper = spawnSleeper();
+  const doneId = "task-mwzfxc11-other1";
+  const liveId = "review-mwzfxc11-other2";
+  writeTrackedJobs(here, [trackedJob(here, "task-mwzfxc11-local1", { status: "completed", phase: "done", workspaceRoot: here })]);
+  writeJobs(there, {
+    stateJobs: [
+      trackedJob(there, doneId, { status: "completed", phase: "done", workspaceRoot: there, threadId: "thr_other" }),
+      trackedJob(there, liveId, {
+        status: "running",
+        phase: "reviewing",
+        jobClass: "review",
+        workspaceRoot: there,
+        pid: sleeper,
+        pidStartedAt: JSON.parse(startTimeOf(sleeper))
+      })
+    ],
+    jobFiles: {
+      [doneId]: { id: doneId, status: "completed", workspaceRoot: there, result: { rawOutput: "Answer from the other checkout." }, rendered: "Answer from the other checkout.\n" },
+      [liveId]: { id: liveId, status: "running", workspaceRoot: there }
+    }
+  });
+
+  const status = companionJson(["status", doneId], { cwd: here });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(status.payload.job.id, doneId);
+  assert.equal(status.payload.job.status, "completed");
+  assert.match(status.stderr, new RegExp(`another workspace: ${there.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+
+  const waited = companionJson(["status", doneId, "--wait"], { cwd: here });
+  assert.equal(waited.status, 0, waited.stderr);
+  assert.equal(waited.payload.waitOutcome, "completed");
+
+  const result = companion(["result", doneId], { cwd: here });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Answer from the other checkout\./);
+
+  const cancel = companionJson(["cancel", liveId], { cwd: here });
+  assert.equal(cancel.status, 0, cancel.stderr);
+  assert.equal(cancel.payload.status, "cancelled");
+  assert.equal(readState(there).jobs.find((job) => job.id === liveId).status, "cancelled");
+  assert.equal(readJobFile(there, liveId).status, "cancelled");
+
+  // Without a job id, status still shows only this workspace.
+  const listing = companionJson(["status", "--all"], { cwd: here });
+  assert.deepEqual(
+    [listing.payload.latestFinished, ...listing.payload.recent, ...listing.payload.running].filter(Boolean).map((job) => job.id),
+    ["task-mwzfxc11-local1"]
+  );
+  assert.deepEqual(readState(here).jobs.map((job) => job.id), ["task-mwzfxc11-local1"]);
+});
+
+test("a full job id that exists in no workspace is reported as such", () => {
+  const here = makeTempDir();
+  writeTrackedJobs(here, [trackedJob(here, "task-mwzfxc11-local2", { status: "completed", phase: "done", workspaceRoot: here })]);
+  const missing = "task-mwzfxc11-nowhre";
+  for (const command of ["status", "result", "cancel"]) {
+    const outcome = companion([command, missing], { cwd: here });
+    assert.equal(outcome.status, 1, `${command}: ${outcome.stderr}`);
+    assert.match(outcome.stderr, new RegExp(`No job ${missing} in any Codex workspace`), command);
+  }
+  // A partial reference keeps the existing message.
+  const partial = companion(["status", "task-nope"], { cwd: here });
+  assert.equal(partial.status, 1);
+  assert.match(partial.stderr, /No job found for "task-nope"/);
+});
+
+test("a job whose workspace was removed is still found by its full id", () => {
+  const here = makeTempDir();
+  const stateRoot = probe(`import { resolveStateRoot } from ${STATE}; console.log(resolveStateRoot());`).trim();
+  const id = "task-mwzfxc11-moved1";
+  const removedWorkspace = path.join(makeTempDir(), "removed-worktree");
+  const stateDir = path.join(stateRoot, "removed-worktree-0123456789abcdef");
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  const job = { id, status: "completed", phase: "done", title: "Codex Task", jobClass: "task", workspaceRoot: removedWorkspace, updatedAt: minutesAgo(1) };
+  fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ version: 1, config: {}, jobs: [job] }));
+  fs.writeFileSync(path.join(stateDir, "jobs", `${id}.json`), JSON.stringify({ ...job, rendered: "Done before the worktree went away.\n" }));
+
+  const result = companion(["result", id], { cwd: here });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Done before the worktree went away\./);
+  assert.equal(fs.existsSync(removedWorkspace), false);
+});

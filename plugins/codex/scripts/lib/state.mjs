@@ -40,8 +40,22 @@ function defaultState() {
   };
 }
 
+// Workspaces whose state directory was found by scanning the state root (see
+// findJobInOtherWorkspaces) rather than derived from their path.
+const pinnedStateDirs = new Map();
+
+export function pinWorkspaceStateDir(workspaceRoot, stateDir) {
+  pinnedStateDirs.set(workspaceRoot, stateDir);
+}
+
 export function resolveStateDir(cwd) {
+  if (pinnedStateDirs.has(cwd)) {
+    return pinnedStateDirs.get(cwd);
+  }
   const workspaceRoot = resolveWorkspaceRoot(cwd);
+  if (pinnedStateDirs.has(workspaceRoot)) {
+    return pinnedStateDirs.get(workspaceRoot);
+  }
   let canonicalWorkspaceRoot = workspaceRoot;
   try {
     canonicalWorkspaceRoot = fs.realpathSync.native(workspaceRoot);
@@ -346,6 +360,44 @@ const FULL_JOB_ID_PATTERN = /^[a-z]+-[0-9a-z]{8,}-[0-9a-z]{1,6}$/;
 
 export function isFullJobId(value) {
   return typeof value === "string" && FULL_JOB_ID_PATTERN.test(value);
+}
+
+function readJsonIfPresent(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// State is kept per workspace, so a job started in another checkout or worktree is not
+// in this one. Look for a full job id in every other workspace's state directory under
+// the state root, by its job file or its state.json entry.
+export function findJobInOtherWorkspaces(jobId, options = {}) {
+  if (!isFullJobId(jobId)) {
+    return null;
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(resolveStateRoot(), { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const stateDir = path.join(resolveStateRoot(), entry.name);
+    if (stateDir === options.excludeStateDir) {
+      continue;
+    }
+    const jobFile = readJsonIfPresent(path.join(stateDir, JOBS_DIR_NAME, `${jobId}.json`));
+    const stateEntry = readJsonIfPresent(path.join(stateDir, STATE_FILE_NAME))?.jobs?.find?.((job) => job?.id === jobId) ?? null;
+    if (stateEntry || jobFile?.id === jobId) {
+      return { stateDir, workspaceRoot: stateEntry?.workspaceRoot ?? jobFile?.workspaceRoot ?? null };
+    }
+  }
+  return null;
 }
 
 export function upsertJob(cwd, jobPatch) {

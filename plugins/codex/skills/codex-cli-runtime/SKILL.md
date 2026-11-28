@@ -62,5 +62,5 @@ Waiting on a background job (for Claude-side callers, never the rescue subagent)
 - It ends as soon as the job finishes. A job whose worker has died counts as failed straight away.
 - `--timeout-ms` (default 240000) bounds the wait. `--poll-interval-ms` (default 2000) sets how often it checks. `--stall-ms` (default 600000; `0` turns it off) stops the wait, without changing the job, when the job's log has not grown for that long.
 - Exit codes: 0 completed; 1 failed, cancelled, or an error such as an unknown job; 2 timed out with the job still running (run it again to keep waiting); 3 stalled. With `--json` the snapshot has `waitOutcome`: `completed`, `failed`, `cancelled`, `timeout` or `stalled`.
-- Jobs belong to the workspace (checkout or worktree) they started in. Pass `--cwd <dir>` to `status` or `result` to read another workspace.
+- Jobs belong to the workspace (checkout or worktree) they started in. Pass `--cwd <dir>` to `status` or `result` to read another workspace. A full job id is also found in any other workspace; "No job <id> in any Codex workspace" means it was never recorded or has been removed (a workspace keeps its latest 50 jobs, and a job is removed when the Claude session that started it ends), not that it is still starting.
 - Fetch the output afterwards with `result <job-id>`.
