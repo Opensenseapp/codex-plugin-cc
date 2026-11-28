@@ -2,8 +2,8 @@ import fs from "node:fs";
 import process from "node:process";
 
 import {
-  isTerminalJobStatus,
-  readJobFileIfPresent,
+  finishedJobRecord,
+  readJobRecords,
   resolveJobLogFile,
   upsertJob,
   withStateLock,
@@ -104,12 +104,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       // The job file and its state.json entry change together, under the state lock, so
       // a progress update cannot undo a cancel written by another process.
       withStateLock(workspaceRoot, () => {
-        const storedJob = readJobFileIfPresent(workspaceRoot, jobId);
-        if (storedJob && isTerminalJobStatus(storedJob.status)) {
+        const records = readJobRecords(workspaceRoot, jobId);
+        if (finishedJobRecord(records)) {
           return;
         }
-        if (storedJob) {
-          writeJobFile(workspaceRoot, jobId, { ...storedJob, ...patch });
+        if (records.stored) {
+          writeJobFile(workspaceRoot, jobId, { ...records.stored, ...patch });
         }
         upsertJob(workspaceRoot, patch);
       });
@@ -181,14 +181,15 @@ function saveJobOutput(job, content) {
   return {};
 }
 
-// Write a finished record unless the job was cancelled meanwhile: a cancel wins.
+// Write a finished record unless the job was cancelled meanwhile, in its job file or
+// its state.json entry: a cancel wins.
 function recordFinishedJob(workspaceRoot, jobId, buildRecord, statePatch) {
   withStateLock(workspaceRoot, () => {
-    const existing = readJobFileIfPresent(workspaceRoot, jobId);
-    if (existing?.status === "cancelled") {
+    const records = readJobRecords(workspaceRoot, jobId);
+    if (records.stored?.status === "cancelled" || records.entry?.status === "cancelled") {
       return;
     }
-    writeJobFile(workspaceRoot, jobId, buildRecord(existing));
+    writeJobFile(workspaceRoot, jobId, buildRecord(records.stored));
     upsertJob(workspaceRoot, { id: jobId, ...statePatch });
   });
 }
@@ -203,10 +204,12 @@ export async function runTrackedJob(job, runner, options = {}) {
     pidStartedAt: readProcessStartTime(process.pid),
     logFile: options.logFile ?? job.logFile ?? null
   };
+  // Starting is decided under the state lock: a job finished in either of its records
+  // (most often cancelled, or failed because its launcher died) is not run.
   withStateLock(job.workspaceRoot, () => {
-    const existing = readJobFileIfPresent(job.workspaceRoot, job.id);
-    if (existing && isTerminalJobStatus(existing.status)) {
-      throw new JobAlreadyFinishedError(existing);
+    const finished = finishedJobRecord(readJobRecords(job.workspaceRoot, job.id));
+    if (finished) {
+      throw new JobAlreadyFinishedError({ ...finished, logFile: finished.logFile ?? runningRecord.logFile });
     }
     writeJobFile(job.workspaceRoot, job.id, runningRecord);
     upsertJob(job.workspaceRoot, runningRecord);

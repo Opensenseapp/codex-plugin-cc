@@ -31,14 +31,15 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   findJobInOtherWorkspaces,
   findJobInStateDir,
+  finishedJobRecord,
   generateJobId,
   getConfig,
   isActiveJobStatus,
   isFullJobId,
-  isTerminalJobStatus,
   listJobs,
   pinWorkspaceStateDir,
   readJobFileIfPresent,
+  readJobRecords,
   resolveJobLogFile,
   resolveStateDir,
   setConfig,
@@ -381,14 +382,18 @@ function finishedWaitOutcome(status) {
   return status === "completed" || status === "cancelled" ? status : "failed";
 }
 
+// --timeout-ms bounds the whole wait: every snapshot gets the deadline, so its lock
+// wait and process checks fit in what is left, and the repair it would write is skipped
+// once the budget is spent. 0 checks once and returns.
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
-  const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
-  const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
+  const startedAt = options.startedAt ?? Date.now();
+  const timeoutMs = parseWaitMs(options.timeoutMs, DEFAULT_STATUS_WAIT_TIMEOUT_MS, "--timeout-ms");
+  const pollIntervalMs = Math.max(100, parseWaitMs(options.pollIntervalMs, DEFAULT_STATUS_POLL_INTERVAL_MS, "--poll-interval-ms"));
   const stallMs = parseWaitMs(options.stallMs, DEFAULT_STATUS_STALL_MS, "--stall-ms");
-  const deadline = Date.now() + timeoutMs;
+  const deadline = startedAt + timeoutMs;
   // Each snapshot overlays the job file and checks the worker, so a job whose worker
   // died is already failed here.
-  let snapshot = buildSingleJobSnapshot(cwd, reference);
+  let snapshot = buildSingleJobSnapshot(cwd, reference, { deadline });
   let waitOutcome;
   let logIdleMs = null;
 
@@ -409,7 +414,7 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
       break;
     }
     await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
-    snapshot = buildSingleJobSnapshot(cwd, job.id);
+    snapshot = buildSingleJobSnapshot(cwd, job.id, { deadline });
   }
 
   return {
@@ -418,6 +423,7 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
     waitTimedOut: waitOutcome === "timeout",
     timeoutMs,
     stallMs,
+    waitedMs: Date.now() - startedAt,
     ...(waitOutcome === "stalled" ? { logIdleMs } : {})
   };
 }
@@ -826,10 +832,11 @@ function spawnDetachedTaskWorker(cwd, jobId) {
 // finished. A worker that dies before running its job would otherwise leave it queued.
 function recordWorkerFailure(workspaceRoot, jobId, message) {
   const failed = withStateLock(workspaceRoot, () => {
-    const existing = readJobFileIfPresent(workspaceRoot, jobId);
-    if (existing && isTerminalJobStatus(existing.status)) {
+    const records = readJobRecords(workspaceRoot, jobId);
+    if (finishedJobRecord(records)) {
       return null;
     }
+    const existing = records.stored;
     const completedAt = nowIso();
     const record = {
       ...(existing ?? { id: jobId, kind: "task", jobClass: "task", title: "Codex Task", workspaceRoot }),
@@ -855,10 +862,12 @@ function recordWorkerFailure(workspaceRoot, jobId, message) {
 }
 
 // The worker reads this record when it starts, so the record is written first and the
-// worker spawned after. The worker records its own pid when it starts the job; the pid
-// recorded here (so cancel can stop a worker that has not got that far, and liveness
-// checks can tell a dead worker from a slow one) is only added while the job is still
-// queued without one, so it never overwrites what the worker wrote meanwhile.
+// worker spawned after. The record names this launcher (pid and start time): until a
+// worker is on record, the launcher's life is the job's launch lease, so a slow worker
+// is not taken for a dead one while its launcher still runs. The worker records its own
+// pid when it starts the job; the pid recorded here (so cancel can stop a worker that
+// has not got that far) is only added while the job is still queued without one, so it
+// never overwrites what the worker wrote meanwhile.
 function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
@@ -869,11 +878,16 @@ function enqueueBackgroundTask(cwd, job, request) {
     phase: "queued",
     pid: null,
     pidStartedAt: null,
+    launcherPid: process.pid,
+    launcherPidStartedAt: readProcessStartTime(process.pid),
     logFile,
     request
   };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
+  const { request: _request, ...queuedEntry } = queuedRecord;
+  withStateLock(job.workspaceRoot, () => {
+    writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+    upsertJob(job.workspaceRoot, queuedEntry);
+  });
 
   const child = spawnDetachedTaskWorker(cwd, job.id);
   if (!child.pid) {
@@ -883,8 +897,9 @@ function enqueueBackgroundTask(cwd, job, request) {
 
   const pidStartedAt = readProcessStartTime(child.pid);
   withStateLock(job.workspaceRoot, () => {
-    const latest = readJobFileIfPresent(job.workspaceRoot, job.id);
-    if (latest?.status !== "queued" || latest.pid) {
+    const records = readJobRecords(job.workspaceRoot, job.id);
+    const latest = records.stored;
+    if (finishedJobRecord(records) || latest?.status !== "queued" || latest.pid) {
       return;
     }
     writeJobFile(job.workspaceRoot, job.id, { ...latest, pid: child.pid, pidStartedAt });
@@ -1132,6 +1147,7 @@ async function handleTaskWorker(argv) {
 }
 
 async function handleStatus(argv) {
+  const startedAt = Date.now();
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd", "timeout-ms", "poll-interval-ms", "stall-ms"],
     booleanOptions: ["json", "all", "wait"]
@@ -1146,6 +1162,7 @@ async function handleStatus(argv) {
       return;
     }
     const snapshot = await waitForSingleJobSnapshot(cwd, reference, {
+      startedAt,
       timeoutMs: options["timeout-ms"],
       pollIntervalMs: options["poll-interval-ms"],
       stallMs: options["stall-ms"]

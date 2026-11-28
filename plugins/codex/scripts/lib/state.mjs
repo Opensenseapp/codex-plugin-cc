@@ -577,6 +577,27 @@ export function listJobs(cwd) {
   return loadState(cwd).jobs;
 }
 
+// A job's two records: its state.json entry and its job file, either of which may be
+// missing.
+export function readJobRecords(cwd, jobId) {
+  return {
+    entry: listJobs(cwd).find((job) => job.id === jobId) ?? null,
+    stored: readJobFileIfPresent(cwd, jobId)
+  };
+}
+
+// The finished record of a job, from its job file or its state.json entry: a terminal
+// status in either place is final, whatever the other one says.
+export function finishedJobRecord({ entry, stored }) {
+  if (stored && isTerminalJobStatus(stored.status)) {
+    return stored;
+  }
+  if (entry && isTerminalJobStatus(entry.status)) {
+    return entry;
+  }
+  return null;
+}
+
 /**
  * Check whether a process with the given pid is currently alive.
  * Cross-platform: uses `process.kill(pid, 0)` which sends signal 0

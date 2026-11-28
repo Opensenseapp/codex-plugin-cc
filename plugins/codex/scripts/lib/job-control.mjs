@@ -15,7 +15,7 @@ import {
   writeJobFile
 } from "./state.mjs";
 import { writeOutputFile } from "./output-file.mjs";
-import { isRecordedProcessGone } from "./process.mjs";
+import { probeRecordedProcess } from "./process.mjs";
 import { appendLogLine, nowIso, renderJobFailureOutput, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -30,6 +30,8 @@ const STORED_LIFECYCLE_FIELDS = [
   "phase",
   "pid",
   "pidStartedAt",
+  "launcherPid",
+  "launcherPidStartedAt",
   "threadId",
   "turnId",
   "startedAt",
@@ -97,16 +99,33 @@ function queuedGraceMs(env = process.env) {
   return Number.isFinite(value) && value >= 0 ? value : DEFAULT_QUEUED_GRACE_MS;
 }
 
-// Why an unfinished job can no longer finish, or null while it still can. A job is
-// only judged by its recorded process: a live one is never touched, and a running
-// entry without a pid (from an older version) is left as it is.
+function isGone(pid, startedAt, options) {
+  return probeRecordedProcess(pid, startedAt ?? null, { deadline: options.deadline }) === "gone";
+}
+
+// Why an unfinished job can no longer finish, or null while it still can. Only positive
+// evidence counts: the recorded worker is gone, or, before any worker was recorded, the
+// process that launched it is gone. A live process, or one whose state cannot be told
+// (ps failing or denied, an unexpected kill error), is never taken for a dead one, and
+// a job's age alone never fails it while a worker or launcher is on record.
 function assessJobLiveness(job, options) {
   if (job.status === "queued") {
     if (job.pid) {
-      return isRecordedProcessGone(job.pid, job.pidStartedAt ?? null)
+      return isGone(job.pid, job.pidStartedAt, options)
         ? `Background worker never started: its process (pid ${job.pid}) exited before it began the job.`
         : null;
     }
+    if (job.launcherPid) {
+      // The launcher records the worker before it exits, and the worker records itself
+      // when it starts, under the same lock this decision is made under. A launcher gone
+      // with no worker on record means no worker will take the job; one that starts
+      // later finds it failed and does not run it.
+      return isGone(job.launcherPid, job.launcherPidStartedAt, options)
+        ? `Background worker never started: the process that launched it (pid ${job.launcherPid}) exited without recording a worker.`
+        : null;
+    }
+    // A queued record that names no process at all (1.1.0 wrote one when its spawn
+    // failed): nothing can take it, and its age is the only evidence.
     const graceMs = queuedGraceMs(options.env);
     const queuedAt = timestampOf(job.createdAt ?? job.updatedAt);
     return Number.isFinite(queuedAt) && Date.now() - queuedAt > graceMs
@@ -114,7 +133,7 @@ function assessJobLiveness(job, options) {
       : null;
   }
   if (job.status === "running" && job.pid) {
-    return isRecordedProcessGone(job.pid, job.pidStartedAt ?? null)
+    return isGone(job.pid, job.pidStartedAt, options)
       ? `Worker exited without finishing: its process (pid ${job.pid}) is gone.`
       : null;
   }
@@ -212,6 +231,9 @@ function listJobEntries(workspaceRoot, reference) {
 // against its recorded process. A change is recomputed under the state lock from what
 // is on disk then, and written back: a worker writes its finished record before it
 // exits and needs the same lock to do so, so a worker found gone here cannot finish later.
+// With options.deadline (an absolute Date.now() value), the process checks and the lock
+// wait fit in what is left of it, and the write-back, which only saves later readers the
+// same work, is skipped once it is spent; the view returned is the same either way.
 function refreshJob(workspaceRoot, entry, options) {
   if (!isActiveJobStatus(entry.status)) {
     return entry;
@@ -220,21 +242,29 @@ function refreshJob(workspaceRoot, entry, options) {
   if (view.job === entry) {
     return entry;
   }
+  const lockTimeoutMs = options.deadline == null ? undefined : Math.floor(options.deadline - Date.now());
+  if (lockTimeoutMs != null && lockTimeoutMs <= 0) {
+    return view.job;
+  }
   try {
-    return withStateLock(workspaceRoot, () => {
-      const latest = listJobs(workspaceRoot).find((candidate) => candidate.id === entry.id);
-      if (!latest) {
-        return view.job;
-      }
-      if (!isActiveJobStatus(latest.status)) {
-        return latest;
-      }
-      const next = currentJobView(workspaceRoot, latest, options);
-      if (next.job !== latest) {
-        persistJobView(workspaceRoot, next);
-      }
-      return next.job;
-    });
+    return withStateLock(
+      workspaceRoot,
+      () => {
+        const latest = findJobEntry(workspaceRoot, entry.id);
+        if (!latest) {
+          return view.job;
+        }
+        if (!isActiveJobStatus(latest.status)) {
+          return latest;
+        }
+        const next = currentJobView(workspaceRoot, latest, options);
+        if (next.job !== latest) {
+          persistJobView(workspaceRoot, next);
+        }
+        return next.job;
+      },
+      { timeoutMs: lockTimeoutMs }
+    );
   } catch {
     // Reading must still work when the repair cannot be written.
     return view.job;
