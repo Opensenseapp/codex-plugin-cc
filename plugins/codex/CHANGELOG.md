@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (Opensense fork)
+## 1.2.0 (Opensense fork, 2026-11-27)
 
 Job tracking and rescue fixes, from a week of real use (188 jobs).
 
